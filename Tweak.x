@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <WebKit/WebKit.h>
 
 static NSString *lastQR = nil;
 static NSTimeInterval lastQRTS = 0;
@@ -25,7 +26,69 @@ static void showTopAlert(NSString *title, NSString *msg) {
     });
 }
 
-// ===== 锁屏跳转：callOncon://qr → 自动导航到扫码页 =====
+// ===== 诊断：callOncon://diag → 抓当前页面的 VC 树 + 所有按钮 + WebView =====
+
+static void collectVCTree(UIViewController *vc, int depth, NSMutableString *out) {
+    for (int i = 0; i < depth; i++) [out appendFormat:@"  "];
+    [out appendFormat:@"%@\n", NSStringFromClass(vc.class)];
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        for (UIViewController *c in [(UINavigationController *)vc viewControllers]) {
+            collectVCTree(c, depth + 1, out);
+        }
+    } else {
+        for (UIViewController *c in vc.childViewControllers) {
+            collectVCTree(c, depth + 1, out);
+        }
+    }
+}
+
+static int gWalkCount = 0;
+
+static void walkViews(UIView *v, int depth, NSMutableString *out) {
+    if (gWalkCount > 500) return;
+    gWalkCount++;
+    for (int i = 0; i < depth; i++) [out appendFormat:@"  "];
+    NSString *cls = NSStringFromClass(v.class);
+    if ([v isKindOfClass:[UIButton class]]) {
+        UIButton *b = (UIButton *)v;
+        NSString *title = [b titleForState:UIControlStateNormal] ?: b.currentTitle ?: @"";
+        NSMutableString *acts = [NSMutableString string];
+        for (id t in b.allTargets) {
+            for (NSString *a in [b actionsForTarget:t forControlEvent:UIControlEventTouchUpInside]) {
+                [acts appendFormat:@"%@(%@) ", a, NSStringFromClass([t class])];
+            }
+        }
+        [out appendFormat:@"%@ [按钮 '%@' -> %@]\n", cls, title, acts];
+    } else if ([v isKindOfClass:[UILabel class]]) {
+        NSString *txt = ((UILabel *)v).text ?: @"";
+        if (txt.length > 30) txt = [txt substringToIndex:30];
+        [out appendFormat:@"%@ [文本 '%@']\n", cls, txt];
+    } else if ([v isKindOfClass:[WKWebView class]]) {
+        WKWebView *wv = (WKWebView *)v;
+        [out appendFormat:@"%@ [WKWebView url=%@]\n", cls, wv.URL ?: @"(无)"];
+    } else {
+        [out appendFormat:@"%@\n", cls];
+    }
+    for (UIView *s in v.subviews) walkViews(s, depth + 1, out);
+}
+
+static void runDiagnostics(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIViewController *root = rootViewController();
+        NSMutableString *msg = [NSMutableString stringWithFormat:@"=== DIAG %@ ===\n", [NSDate date]];
+        NSMutableString *tree = [NSMutableString string];
+        if (root) collectVCTree(root, 0, tree);
+        [msg appendFormat:@"VC树:\n%@\n\n视图按钮/文本/WebView:\n", tree];
+        gWalkCount = 0;
+        UIWindow *window = root.view.window;
+        if (window) walkViews(window, 0, msg);
+        if (gWalkCount >= 500) [msg appendString:@"\n...(视图过多，已截断)"];
+        [[UIPasteboard generalPasteboard] setString:msg];
+        showTopAlert(@"QRHook 诊断完成", [NSString stringWithFormat:@"已复制 %u 个视图信息到剪贴板\n\nVC树:\n%@", gWalkCount, tree]);
+    });
+}
+
 
 static BOOL isQRRoute(NSURL *url) {
     if (!url) return NO;
@@ -93,6 +156,15 @@ static BOOL navigateToScanPage(NSString **errOut) {
 
 // delegate 的 application:openURL:options: 替换实现
 static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url, NSDictionary *options) {
+    NSString *host = (url.host ?: @"").lowercaseString;
+    if ([host isEqualToString:@"diag"]) {
+        runDiagnostics();
+        if (gOrigOpenURLIMP) {
+            return ((BOOL(*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))gOrigOpenURLIMP)
+                (self, _cmd, application, url, options);
+        }
+        return YES;
+    }
     if (isQRRoute(url)) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
