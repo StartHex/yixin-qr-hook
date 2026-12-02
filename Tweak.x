@@ -16,7 +16,7 @@ static void appendLog(NSString *line) {
     [fh closeFile];
 }
 
-static NSString *topViewController(void) {
+static UIViewController *rootViewController(void) {
     UIWindowScene *scene = nil;
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if ([s isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)s; break; }
@@ -85,7 +85,7 @@ static void showQRAlert(NSString *url) {
         // 同时记录根 VC 类名
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            appendLog([NSString stringWithFormat:@"[rootVC] %@\n", topViewController() ?: @"nil"]);
+            appendLog([NSString stringWithFormat:@"[rootVC] %@\n", rootViewController() ?: @"nil"]);
         });
     }
 }
