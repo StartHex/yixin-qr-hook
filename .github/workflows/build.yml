@@ -1,0 +1,75 @@
+name: build
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git curl perl file xz-utils libssl-dev libplist-dev
+
+      - name: Setup Theos
+        run: |
+          export THEOS="$HOME/theos"
+          if [ ! -d "$THEOS/.git" ]; then
+            git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          fi
+          if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
+            git clone --depth 1 --filter=blob:none https://github.com/theos/sdks.git /tmp/theos-sdks
+            git -C /tmp/theos-sdks sparse-checkout set --no-cone '/iPhoneOS*.sdk/*'
+            mkdir -p "$THEOS/sdks"
+            cp -r /tmp/theos-sdks/iPhoneOS*.sdk "$THEOS/sdks/"
+            ls "$THEOS/sdks/"
+          fi
+          for i in 1 2 3; do
+            if bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"; then break; fi
+            echo "install-theos attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          test -x "$THEOS/bin/logos.pl" || { echo "FATAL: theos bin missing"; exit 1; }
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure ldid
+        run: |
+          if ! command -v ldid >/dev/null 2>&1; then
+            echo "ldid not found, building from source..."
+            git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
+            make -C /tmp/ldid -j4
+            sudo make -C /tmp/ldid install PREFIX=/usr
+          fi
+          echo "ldid at: $(command -v ldid)"
+
+      - name: Build (rootful)
+        run: |
+          make clean || true
+          make package FINALPACKAGE=1 ARCHS="arm64" 2>&1 | tail -60
+          mkdir -p out-rootful
+          cp packages/*.deb out-rootful/
+
+      - name: Build (rootless, for Dopamine)
+        run: |
+          make clean || true
+          make package FINALPACKAGE=1 ARCHS="arm64" THEOS_PACKAGE_SCHEME=rootless 2>&1 | tail -60
+          mkdir -p out-rootless
+          cp packages/*.deb out-rootless/
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          cp out-rootful/*.deb out/ 2>/dev/null || echo "no rootful deb"
+          cp out-rootless/*.deb out/ 2>/dev/null || echo "no rootless deb"
+          ls -la out/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YiXinQRHook-debs
+          path: out/*.deb
