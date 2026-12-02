@@ -154,11 +154,121 @@ static BOOL navigateToScanPage(NSString **errOut) {
     return NO;
 }
 
+// ===== 签到/签退：callOncon://signin / callOncon://signout → 跳页 + 自动点击 =====
+
+static UIButton *findButtonTitled(UIView *v, NSString *kw) {
+    if ([v isKindOfClass:[UIButton class]]) {
+        NSString *t = [(UIButton *)v titleForState:UIControlStateNormal] ?: @"";
+        if ([t containsString:kw]) return (UIButton *)v;
+    }
+    for (UIView *s in v.subviews) {
+        UIButton *r = findButtonTitled(s, kw);
+        if (r) return r;
+    }
+    return nil;
+}
+
+static void clickSignButtonAfter(NSString *want, NSTimeInterval delay) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIViewController *root = rootViewController();
+        UIWindow *window = root.view.window;
+        if (!window) { showTopAlert(@"QRHook", @"找不到 window，无法点击按钮"); return; }
+        UIButton *btn = findButtonTitled(window, want);
+        if (btn) {
+            [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+            showTopAlert(@"QRHook 已自动点击", [NSString stringWithFormat:@"「%@」按钮", want]);
+        } else {
+            showTopAlert(@"QRHook 未找到按钮", [NSString stringWithFormat:@"页面上没有标题含「%@」的按钮", want]);
+        }
+    });
+}
+
+static BOOL navigateToSignPage(NSString *want, NSString **errOut) {
+    UIViewController *root = rootViewController();
+    if (!root) { if (errOut) *errOut = @"root VC 不存在"; return NO; }
+
+    UITabBarController *tab = nil;
+    if ([root isKindOfClass:[UITabBarController class]]) {
+        tab = (UITabBarController *)root;
+    } else {
+        for (UIViewController *c in root.childViewControllers) {
+            if ([c isKindOfClass:[UITabBarController class]]) { tab = (UITabBarController *)c; break; }
+        }
+    }
+    if (!tab) { if (errOut) *errOut = @"未找到 UITabBarController"; return NO; }
+
+    Class signClass = NSClassFromString(@"YXAppSignInViewController");
+    if (!signClass) { if (errOut) *errOut = @"找不到 YXAppSignInViewController 类"; return NO; }
+
+    // 1) 栈里已有签到页实例 → 直接切过去
+    for (UIViewController *tvc in tab.viewControllers) {
+        if (![tvc isKindOfClass:[UINavigationController class]]) continue;
+        UINavigationController *nav = (UINavigationController *)tvc;
+        for (UIViewController *vc in nav.viewControllers) {
+            if ([vc isKindOfClass:signClass]) {
+                tab.selectedIndex = [tab.viewControllers indexOfObject:tvc];
+                [nav popToViewController:vc animated:NO];
+                return YES;
+            }
+        }
+    }
+
+    // 2) 没有 → 找工作台 tab（YXWorkbenchMainViewController），push 新签到页
+    Class wbClass = NSClassFromString(@"YXWorkbenchMainViewController");
+    for (UIViewController *tvc in tab.viewControllers) {
+        if (![tvc isKindOfClass:[UINavigationController class]]) continue;
+        UINavigationController *nav = (UINavigationController *)tvc;
+        BOOL hasWB = NO;
+        for (UIViewController *vc in nav.viewControllers) {
+            if (wbClass && [vc isKindOfClass:wbClass]) { hasWB = YES; break; }
+        }
+        if (!hasWB) continue;
+        tab.selectedIndex = [tab.viewControllers indexOfObject:tvc];
+        [nav popToRootViewControllerAnimated:NO];
+        UIViewController *sign = [[signClass alloc] init];
+        if (!sign) { if (errOut) *errOut = @"实例化 YXAppSignInViewController 失败"; return NO; }
+        UINavigationController *weakNav = nav;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakNav pushViewController:sign animated:NO];
+        });
+        return YES;
+    }
+
+    if (errOut) *errOut = @"所有 tab 都没找到工作台 (YXWorkbenchMainViewController)";
+    return NO;
+}
+
 // delegate 的 application:openURL:options: 替换实现
 static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url, NSDictionary *options) {
     NSString *host = (url.host ?: @"").lowercaseString;
     if ([host isEqualToString:@"diag"]) {
         runDiagnostics();
+        if (gOrigOpenURLIMP) {
+            return ((BOOL(*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))gOrigOpenURLIMP)
+                (self, _cmd, application, url, options);
+        }
+        return YES;
+    }
+    // 签到/签退路由
+    NSString *want = nil;
+    if ([host isEqualToString:@"signin"] || [host isEqualToString:@"checkin"] || [host isEqualToString:@"qiandao"]) {
+        want = @"签到";
+    } else if ([host isEqualToString:@"signout"] || [host isEqualToString:@"checkout"] || [host isEqualToString:@"qiantui"]) {
+        want = @"签退";
+    }
+    if (want) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            NSString *e = nil;
+            BOOL ok = navigateToSignPage(want, &e);
+            if (ok) {
+                clickSignButtonAfter(want, 1.5);
+            } else {
+                showTopAlert(@"QRHook 跳转失败", e);
+            }
+        });
         if (gOrigOpenURLIMP) {
             return ((BOOL(*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))gOrigOpenURLIMP)
                 (self, _cmd, application, url, options);
