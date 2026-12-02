@@ -2,7 +2,8 @@
 
 static NSString *lastQR = nil;
 static NSTimeInterval lastQRTS = 0;
-static NSString *gSchemes = nil;  // 启动时收集的 URL scheme 列表
+static NSString *gSchemes = nil;
+static NSMutableArray<NSString *> *gRecentVCs;  // 最近出现的 VC 类名
 
 static UIViewController *rootViewController(void) {
     UIWindowScene *scene = nil;
@@ -12,20 +13,33 @@ static UIViewController *rootViewController(void) {
     return scene.windows.firstObject.rootViewController;
 }
 
+// 递归抓完整 VC 树（导航栈 + 子 VC）
+static void collectVCTree(UIViewController *vc, int depth, NSMutableString *out) {
+    for (int i = 0; i < depth; i++) [out appendFormat:@"  "];
+    [out appendFormat:@"%@\n", NSStringFromClass(vc.class)];
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        for (UIViewController *c in [(UINavigationController *)vc viewControllers]) {
+            collectVCTree(c, depth + 1, out);
+        }
+    } else {
+        for (UIViewController *c in vc.childViewControllers) {
+            collectVCTree(c, depth + 1, out);
+        }
+    }
+}
+
 static void showQRAlert(NSString *url) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        // 扫码时可见的视图控制器链，用于定位扫码页类名
         UIViewController *root = rootViewController();
-        NSMutableString *chain = [NSMutableString string];
-        for (UIViewController *vc = root; vc; vc = vc.presentedViewController) {
-            [chain appendFormat:@"%@ > ", NSStringFromClass(vc.class)];
-        }
+        NSMutableString *tree = [NSMutableString string];
+        if (root) collectVCTree(root, 0, tree);
 
+        NSString *recent = [gRecentVCs componentsJoinedByString:@" -> "];
         NSString *msg = [NSString stringWithFormat:
-            @"QR: %@\n\n--- 诊断信息 ---\nURL schemes: %@\nVC链: %@",
-            url, gSchemes ?: @"无", chain];
+            @"QR: %@\n\n--- 诊断信息 ---\nURL schemes: %@\n\n最近出现的VC:\n%@\n\n完整VC树:\n%@",
+            url, gSchemes ?: @"无", recent ?: @"(无)", tree];
 
-        // 整段诊断信息直接复制到剪贴板
+        // 整段诊断信息复制到剪贴板
         [[UIPasteboard generalPasteboard] setString:msg];
 
         UIViewController *top = root;
@@ -40,6 +54,20 @@ static void showQRAlert(NSString *url) {
         [top presentViewController:ac animated:YES completion:nil];
     });
 }
+
+%hook UIViewController
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    if (![self isKindOfClass:UIAlertController.class]) {
+        if (!gRecentVCs) gRecentVCs = [NSMutableArray new];
+        NSString *name = NSStringFromClass(self.class);
+        if (gRecentVCs.lastObject != name) {
+            [gRecentVCs addObject:name];
+            if (gRecentVCs.count > 15) [gRecentVCs removeObjectAtIndex:0];
+        }
+    }
+}
+%end
 
 %hook AVMetadataMachineReadableCodeObject
 - (NSString *)stringValue {
@@ -64,5 +92,6 @@ static void showQRAlert(NSString *url) {
             [dump appendFormat:@"%@ ", [t[@"CFBundleURLSchemes"] componentsJoinedByString:@","]];
         }
         gSchemes = dump.length ? [dump copy] : @"(未注册)";
+        gRecentVCs = [NSMutableArray new];
     }
 }
