@@ -1,6 +1,6 @@
 Package: com.starthex.yixinqrhook
 Name: YiXinQRHook
-Version: 0.0.11
+Version: 0.0.12
 Architecture: iphoneos-arm
 Description: YiXin (com.sitech.OnconNBC) QR scan URL capture tweak
 Author: StartHex
