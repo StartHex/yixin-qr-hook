@@ -133,7 +133,7 @@ static void walkViews(UIView *v, int depth, NSMutableString *out) {
         UIControl *c = (UIControl *)v;
         NSString *t = @"";
         if ([c isKindOfClass:[UIButton class]]) {
-            t = [c titleForState:UIControlStateNormal] ?: @"";
+            t = [(UIButton *)c titleForState:UIControlStateNormal] ?: @"";
         }
         if (!t.length) t = c.accessibilityLabel ?: @"";
         NSMutableString *acts = [NSMutableString string];
