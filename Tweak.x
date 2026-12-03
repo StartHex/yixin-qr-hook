@@ -623,36 +623,31 @@ static UIViewController *topPresentedVC(void) {
     return r;
 }
 
-// ===== v0.0.19：捕获并回放真实 op 值 =====
-// 诊断确认：裸建的签到页 op=0，tapOPAction: 内部按 op 分支会空转。
-// 通过 hook setOp_string:（参数按 NSInteger 位模式记录，绝不对它发消息——
-// 无论真实类型是标量还是对象，位透传都安全）捕获应用手动进入时设置的真实值，
-// 自动触发时若 op 为 0/nil 则回放。用户手动进一次签到页即可完成捕获。
-static NSInteger gCapOps[3];
-static int gCapOpCount = 0;
+// ===== v0.0.20：viewDidLoad 捕获 + 回放真实参数 =====
+// v0.0.19 教训：hook setOp_string: 捕获不到（op 可能在 initWithView 时直接赋值，
+// 绕过 setter）。改为 hook viewDidLoad（页面加载完成瞬间），用 KVC 读
+// op_string / enter_code / isBack 的真实值（KVC 读标量自动装箱成 NSNumber，
+// 存下原始对象，回放时 setValue: 类型绝对正确）。
+// 回放映射：isBack=NO → 签到位；isBack=YES → 签退位；按捕获顺序兜底。
+static id gCapOpSignIn = nil;
+static id gCapOpSignOut = nil;
+static id gCapEnterCode = nil;
+static NSInteger gLastFiredAddr = 0;   // 同一签到页实例只触发一次
 
 static NSString *capOpsString(void) {
-    if (gCapOpCount == 0) return @"(未捕获，请手动进一次签到页)";
-    NSMutableString *s = [NSMutableString string];
-    for (int i = 0; i < gCapOpCount; i++) {
-        [s appendFormat:@"%ld ", (long)gCapOps[i]];
-    }
-    return s;
+    return [NSString stringWithFormat:@"signin=%@ signout=%@ enter_code=%@",
+        gCapOpSignIn ?: @"(空)", gCapOpSignOut ?: @"(空)", gCapEnterCode ?: @"(空)"];
 }
 
-static NSInteger opForWant(NSString *want) {
-    // 第 1 个捕获值视为签到，第 2 个不同值视为签退
-    if ([want isEqualToString:@"签退"] && gCapOpCount >= 2) return gCapOps[1];
-    if (gCapOpCount >= 1) return gCapOps[0];
-    return 0;
+static id opObjectForWant(NSString *want) {
+    if ([want isEqualToString:@"签退"] && gCapOpSignOut) return gCapOpSignOut;
+    if (gCapOpSignIn) return gCapOpSignIn;
+    return nil;
 }
 
-// 回放 op 值：KVC 对标量属性自动装箱/拆箱；若实为对象属性则再试字符串
-static void trySetOpValue(UIViewController *vc, NSInteger v) {
-    if (v == 0 || !vc) return;
-    @try { [vc setValue:@(v) forKey:@"op_string"]; return; } @catch (NSException *e) {}
-    @try { [vc setValue:[NSString stringWithFormat:@"%ld", (long)v] forKey:@"op_string"]; }
-    @catch (NSException *e) {}
+static void trySetOpObject(UIViewController *vc, id obj) {
+    if (!obj || !vc) return;
+    @try { [(id)vc setValue:obj forKey:@"op_string"]; } @catch (NSException *e) {}
 }
 
 // v0.0.17：彻底放弃直接调 tapOPAction:。
@@ -797,6 +792,22 @@ static void waitThenFire(NSString *want, int remaining) {
     if ([pres isKindOfClass:[UIAlertController class]]) {
         [pres dismissViewControllerAnimated:NO completion:nil];
     }
+    // v0.0.20：必须等到真正的签到 VC（topSignVC 找不到时会兜底返回根 VC，
+    // 对根 VC 操作无意义），且页面出现后至少稳定约 2.4 秒再触发（防过早点击
+    // 卡住页面——用户实测反馈），同一实例只触发一次
+    if (![vc isKindOfClass:NSClassFromString(@"YXAppSignInViewController")]) {
+        if (remaining > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ waitThenFire(want, remaining - 1); });
+        }
+        return;
+    }
+    if (remaining > 26) {   // 前 4 次（≈2.4s）只等待
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ waitThenFire(want, remaining - 1); });
+        return;
+    }
+    if ((NSInteger)(void *)vc == gLastFiredAddr) return;  // 该实例已触发过
     // 等 signImageView 就绪，且定位加载完成
     id signImg = nil;
     @try { signImg = [vc valueForKey:@"signImageView"]; } @catch (NSException *e) {}
@@ -806,13 +817,14 @@ static void waitThenFire(NSString *want, int remaining) {
                        dispatch_get_main_queue(), ^{ waitThenFire(want, remaining - 1); });
         return;
     }
-    // v0.0.19：op 为 0/nil 时回放捕获到的真实 op（裸建 VC 不会自带 op）
+    gLastFiredAddr = (NSInteger)(void *)vc;
+    // v0.0.20：op 为 0/nil 时回放捕获到的真实参数对象（类型与捕获时完全一致）
     id curOp = nil;
     @try { curOp = [vc valueForKey:@"op_string"]; } @catch (NSException *e) {}
     BOOL opEmpty = (curOp == nil ||
                     ([curOp isKindOfClass:[NSNumber class]] && [(NSNumber *)curOp integerValue] == 0) ||
                     ([curOp isKindOfClass:[NSString class]] && [(NSString *)curOp integerValue] == 0));
-    if (opEmpty) trySetOpValue(vc, opForWant(want));
+    if (opEmpty) trySetOpObject(vc, opObjectForWant(want));
     NSString *how = fireSignSafely();
     showHUD([NSString stringWithFormat:@"已触发「%@」打卡 %@", want, how], 3.0);
     pollSignAfterFire(want, how, 16);
@@ -938,16 +950,38 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
 // 注意：绝不 hook sendRequestByType:IP: —— 其 IP: 参数类型未知，
 // 对非对象参数发 isKindOfClass: 会 EXC_BAD_ACCESS 闪退（v0.0.14 教训）。
 %hook YXAppSignInViewController
-- (void)setOp_string:(NSInteger)op {
-    // 按位记录，不对参数发消息（真实类型未知，标量/对象均安全透传）
-    if (op != 0) {
-        BOOL have = NO;
-        for (int i = 0; i < gCapOpCount; i++) {
-            if (gCapOps[i] == op) { have = YES; break; }
-        }
-        if (!have && gCapOpCount < 3) gCapOps[gCapOpCount++] = op;
-    }
+- (void)viewDidLoad {
     %orig;
+    // v0.0.20 捕获：应用手动进入时此刻 op_string/enter_code/isBack 已就绪
+    //（无论 setter 还是 init 参数赋值，KVC 都能读到）。存原始对象，回放零风险。
+    @try {
+        id selfId = (id)self;
+        id op = [selfId valueForKey:@"op_string"];
+        id ec = [selfId valueForKey:@"enter_code"];
+        id ib = [selfId valueForKey:@"isBack"];
+        BOOL back = NO;
+        if ([ib isKindOfClass:[NSNumber class]]) back = [(NSNumber *)ib boolValue];
+        BOOL opMeaningful = op && !([op isKindOfClass:[NSNumber class]] && [(NSNumber *)op integerValue] == 0)
+                               && !([op isKindOfClass:[NSString class]] && [(NSString *)op integerValue] == 0);
+        if (opMeaningful) {
+            if (back) {
+                if (!gCapOpSignOut || ![op isEqual:gCapOpSignOut]) gCapOpSignOut = op;
+            } else {
+                if (!gCapOpSignIn || ![op isEqual:gCapOpSignIn]) {
+                    if (gCapOpSignIn && !gCapOpSignOut) gCapOpSignOut = gCapOpSignIn;
+                    gCapOpSignIn = op;
+                }
+            }
+        }
+        if ([ec isKindOfClass:[NSString class]] && [(NSString *)ec length]) gCapEnterCode = ec;
+        NSString *info = [NSString stringWithFormat:
+            @"[QRHook捕获] op=%@ isBack=%d enter_code=%@ | signin位=%@ signout位=%@\n",
+            op ?: @"nil", back,
+            ([ec isKindOfClass:[NSString class]] ? ec : @"(非文本)"),
+            gCapOpSignIn ?: @"(空)", gCapOpSignOut ?: @"(空)"];
+        [[UIPasteboard generalPasteboard] setString:info];
+        showHUD(@"QRHook 已捕获签到页参数（见剪贴板）", 2.0);
+    } @catch (NSException *e) {}
 }
 
 - (void)signInOrOutSuccessResult:(id)result {
