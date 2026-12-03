@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
+#import <objc/message.h>
 
 static NSString *lastQR = nil;
 static NSTimeInterval lastQRTS = 0;
@@ -330,6 +331,55 @@ static UIControl *findSignControl(UIView *root, NSString *kw) {
     return findControlViaLabel(root, kw);
 }
 
+// ===== 第三阶段：UIView + Tap 手势结构（易信签到按钮就是这种） =====
+
+static BOOL hasTapGesture(UIView *v) {
+    for (UIGestureRecognizer *g in v.gestureRecognizers) {
+        if ([g isKindOfClass:[UITapGestureRecognizer class]]) return YES;
+    }
+    return NO;
+}
+
+// 通过私有 _targets 触发手势的所有 target-action
+static BOOL fireTapGestures(UIView *v) {
+    BOOL fired = NO;
+    for (UIGestureRecognizer *g in [v.gestureRecognizers copy]) {
+        if (![g isKindOfClass:[UITapGestureRecognizer class]]) continue;
+        NSArray *targets = nil;
+        @try { targets = [g valueForKey:@"_targets"]; } @catch (NSException *e) {}
+        if (!targets.count) continue;
+        for (id ta in targets) {
+            id target = nil;
+            NSString *action = nil;
+            @try {
+                target = [ta valueForKey:@"_target"];
+                action = [ta valueForKey:@"_action"];
+            } @catch (NSException *e) {}
+            if (target && action.length) {
+                SEL sel = NSSelectorFromString(action);
+                if ([target respondsToSelector:sel]) {
+                    void (*msg)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+                    msg(target, sel, g);
+                    fired = YES;
+                }
+            }
+        }
+    }
+    return fired;
+}
+
+static UIView *findLabelMatching(UIView *v, NSString *kw) {
+    if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)v).text ?: @"";
+        if (t.length && [t containsString:kw]) return v;
+    }
+    for (UIView *s in v.subviews) {
+        UIView *r = findLabelMatching(s, kw);
+        if (r) return r;
+    }
+    return nil;
+}
+
 // 失败诊断：列出页面上的 UIControl 和 UILabel 文本
 static void collectControlInfo(UIView *v, NSMutableString *out) {
     if ([v isKindOfClass:[UIControl class]]) {
@@ -351,19 +401,75 @@ static void pollAndClickControl(NSString *want, int remaining) {
         }
         return;
     }
-    UIControl *btn = findSignControl(root.view.window, want);
+    UIView *windowView = root.view.window;
+
+    // 阶段 1+2：UIControl 自身匹配 / UILabel 向上找 UIControl
+    UIControl *btn = findSignControl(windowView, want);
     if (btn) {
         [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
-        showHUD([NSString stringWithFormat:@"已自动点击「%@」", want], 2.5);
-    } else if (remaining > 0) {
+        showHUD([NSString stringWithFormat:@"已自动点击「%@」(UIControl)", want], 2.5);
+        return;
+    }
+
+    // 阶段 3：找到匹配的 UILabel，向上找带 Tap 手势的祖先视图
+    UIView *lbl = findLabelMatching(windowView, want);
+    if (lbl) {
+        UIView *p = lbl.superview;
+        UIView *tapView = nil;
+        UIView *classView = nil;
+        NSMutableString *chain = [NSMutableString string];
+        for (int i = 0; i < 15 && p; i++) {
+            if (i > 0) [chain appendFormat:@" > "];
+            [chain appendFormat:@"%@", NSStringFromClass(p.class)];
+            if (!tapView && hasTapGesture(p)) tapView = p;
+            if (!classView) {
+                NSString *cn = NSStringFromClass(p.class);
+                if ([cn containsString:@"utton"] || [cn containsString:@"ontrol"]) classView = p;
+            }
+            p = p.superview;
+        }
+        if (tapView && fireTapGestures(tapView)) {
+            showHUD([NSString stringWithFormat:@"已自动点击「%@」(手势)", want], 2.5);
+            return;
+        }
+        // 阶段 4：类名含 Button/Control 的视图，用 accessibilityActivate 模拟激活
+        if (classView && [classView respondsToSelector:@selector(accessibilityActivate)]) {
+            BOOL ok = [classView accessibilityActivate];
+            if (ok) {
+                showHUD([NSString stringWithFormat:@"已自动点击「%@」(模拟激活)", want], 2.5);
+                return;
+            }
+        }
+        // label 自身带手势的情况（少见）
+        if (hasTapGesture(lbl) && fireTapGestures(lbl)) {
+            showHUD([NSString stringWithFormat:@"已自动点击「%@」(label手势)", want], 2.5);
+            return;
+        }
+        // 全部失败 → 给出祖先链，用于精确定位
+        if (remaining > 0) {
+            // 先记录一次失败信息，重试中页面可能还在加载
+            static NSString *lastChain = nil;
+            lastChain = chain;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ pollAndClickControl(want, remaining - 1); });
+            return;
+        }
+        NSMutableString *found = [NSMutableString string];
+        collectControlInfo(windowView, found);
+        showTopAlert(@"QRHook 未找到按钮",
+            [NSString stringWithFormat:@"「%@」label 的祖先链: %@\n均未找到可点击目标(UIControl/手势/Button类)。\n请把此截图发我。", want, chain]);
+        return;
+    }
+
+    if (remaining > 0) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ pollAndClickControl(want, remaining - 1); });
-    } else {
-        NSMutableString *found = [NSMutableString string];
-        collectControlInfo(root.view.window, found);
-        showTopAlert(@"QRHook 未找到按钮",
-            [NSString stringWithFormat:@"重试 10 次仍未找到「%@」。\n页面上现有控件/文本: %@\n若为空，请停在签到页后 Safari 输入 callOncon://diag 发我结果。", want, found.length ? found : @"(无)"]);
+        return;
     }
+    NSMutableString *found = [NSMutableString string];
+    collectControlInfo(windowView, found);
+    showTopAlert(@"QRHook 未找到按钮",
+        [NSString stringWithFormat:@"重试 10 次仍未找到「%@」。\n页面上现有控件/文本: %@\n若为空，请停在签到页后 Safari 输入 callOncon://diag 发我结果。", want, found.length ? found : @"(无)"]);
 }
 
 static BOOL navigateToSignPage(NSString **errOut) {
