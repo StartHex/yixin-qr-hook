@@ -807,7 +807,7 @@ static void waitThenFire(NSString *want, int remaining) {
                        dispatch_get_main_queue(), ^{ waitThenFire(want, remaining - 1); });
         return;
     }
-    if ((NSInteger)(void *)vc == gLastFiredAddr) return;  // 该实例已触发过
+    if ((NSInteger)(__bridge void *)vc == gLastFiredAddr) return;  // 该实例已触发过
     // 等 signImageView 就绪，且定位加载完成
     id signImg = nil;
     @try { signImg = [vc valueForKey:@"signImageView"]; } @catch (NSException *e) {}
@@ -817,7 +817,7 @@ static void waitThenFire(NSString *want, int remaining) {
                        dispatch_get_main_queue(), ^{ waitThenFire(want, remaining - 1); });
         return;
     }
-    gLastFiredAddr = (NSInteger)(void *)vc;
+    gLastFiredAddr = (NSInteger)(__bridge void *)vc;
     // v0.0.20：op 为 0/nil 时回放捕获到的真实参数对象（类型与捕获时完全一致）
     id curOp = nil;
     @try { curOp = [vc valueForKey:@"op_string"]; } @catch (NSException *e) {}
