@@ -753,7 +753,7 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
 - (void)sendRequestByType:(NSInteger)type IP:(id)ip {
     gLastTypeValue = (NSInteger)type;
     NSString *op = nil;
-    @try { op = [self valueForKey:@"op_string"]; } @catch (NSException *e) {}
+    @try { op = [(id)self valueForKey:@"op_string"]; } @catch (NSException *e) {}
     if (op.length) gLastOp = [op copy];
     NSString *ipStr = ([ip isKindOfClass:[NSString class]] && ((NSString *)ip).length) ? ip : @"(nil)";
     NSString *cap = [NSString stringWithFormat:@"[QRHook] sendRequestByType type=%ld op=%@ IP=%@\n",
