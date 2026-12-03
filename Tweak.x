@@ -177,6 +177,20 @@ static void walkBarButtons(UIViewController *vc, int depth, NSMutableString *out
     }
 }
 
+// dump 类的实例方法列表（用于定位签到按钮的 action 方法名）
+static void dumpMethods(Class cls, NSMutableString *out) {
+    if (!cls) return;
+    unsigned int count = 0;
+    Method *ms = class_copyMethodList(cls, &count);
+    [out appendFormat:@"\n--- %@ 实例方法(%u个) ---\n", NSStringFromClass(cls), count];
+    for (unsigned int i = 0; i < count; i++) {
+        [out appendFormat:@"%@  ", NSStringFromSelector(method_getName(ms[i]))];
+        if ((i + 1) % 5 == 0) [out appendFormat:@"\n"];
+    }
+    [out appendFormat:@"\n"];
+    free(ms);
+}
+
 static void runDiagnostics(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -186,6 +200,9 @@ static void runDiagnostics(void) {
         if (root) collectVCTree(root, 0, tree);
         collectPresented(root, tree);
         [msg appendFormat:@"VC树:\n%@\n", tree];
+        // 签到相关类的方法列表（定位签到 action 用）
+        dumpMethods(NSClassFromString(@"YXAppSignInViewController"), msg);
+        dumpMethods(NSClassFromString(@"YXWorkbenchMainViewController"), msg);
         UITabBarController *tab = findTabBarController();
         if (tab) {
             NSMutableString *bb = [NSMutableString string];
@@ -479,7 +496,7 @@ static void pollAndClickControl(NSString *want, BOOL exact, int remaining) {
     NSMutableString *found = [NSMutableString string];
     collectControlInfo(windowView, found);
     showTopAlert(@"QRHook 未找到按钮",
-        [NSString stringWithFormat:@"重试 10 次仍未找到「%@」。\n页面上现有控件/文本: %@\n若为空，请停在签到页后 Safari 输入 callOncon://diag 发我结果。", want, found.length ? found : @"(无)"]);
+        [NSString stringWithFormat:@"重试 30 次(约18秒)仍未找到「%@」。\n页面上现有控件/文本: %@\n请把 callOncon://diag 的剪贴板内容发我（新版已含签到类方法列表）。", want, found.length ? found : @"(无)"]);
 }
 
 static BOOL navigateToSignPage(NSString **errOut) {
@@ -565,7 +582,7 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
             NSString *e = nil;
             BOOL ok = navigateToSignPage(&e);
             if (ok) {
-                pollAndClickControl(want, NO, 10);
+                pollAndClickControl(want, NO, 30);
             } else {
                 showTopAlert(@"QRHook 跳转失败", e);
             }
