@@ -108,7 +108,7 @@ static void walkViews(UIView *v, int depth, NSMutableString *out) {
         [out appendFormat:@"%@ [文本 '%@']\n", cls, txt];
     } else if ([v isKindOfClass:[WKWebView class]]) {
         WKWebView *wv = (WKWebView *)v;
-        [out appendFormat:@"%@ [WKWebView url=%@]\n", cls, wv.URL ? [wv.URL absoluteString] : @"(无)");
+        [out appendFormat:@"%@ [WKWebView url=%@]\n", cls, wv.URL ? wv.URL.absoluteString : @"(无)");
     } else {
         [out appendFormat:@"%@\n", cls];
     }
