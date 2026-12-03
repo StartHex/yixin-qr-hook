@@ -108,7 +108,7 @@ static void walkViews(UIView *v, int depth, NSMutableString *out) {
         [out appendFormat:@"%@ [文本 '%@']\n", cls, txt];
     } else if ([v isKindOfClass:[WKWebView class]]) {
         WKWebView *wv = (WKWebView *)v;
-        [out appendFormat:@"%@ [WKWebView url=%@]\n", cls, wv.URL ?: @"(无)");
+        [out appendFormat:@"%@ [WKWebView url=%@]\n", cls, wv.URL ? [wv.URL absoluteString] : @"(无)");
     } else {
         [out appendFormat:@"%@\n", cls];
     }
@@ -122,11 +122,11 @@ static void walkBarButtons(UIViewController *vc, int depth, NSMutableString *out
     UINavigationItem *ni = vc.navigationItem;
     if (ni) {
         for (UIBarButtonItem *bi in ni.leftBarButtonItems)
-            [out appendFormat:@"  [左导航按钮] title=%@ action=%@\n", bi.title ?: @"(无)", bi.action ?: @"(无)"];
+            [out appendFormat:@"  [左导航按钮] title=%@ action=%@\n", bi.title ?: @"(无)", bi.action ? NSStringFromSelector(bi.action) : @"(无)"];
         for (UIBarButtonItem *bi in ni.rightBarButtonItems)
-            [out appendFormat:@"  [右导航按钮] title=%@ action=%@\n", bi.title ?: @"(无)", bi.action ?: @"(无)"];
+            [out appendFormat:@"  [右导航按钮] title=%@ action=%@\n", bi.title ?: @"(无)", bi.action ? NSStringFromSelector(bi.action) : @"(无)"];
         if (ni.backBarButtonItem)
-            [out appendFormat:@"  [返回按钮] title=%@ action=%@\n", ni.backBarButtonItem.title ?: @"(无)", ni.backBarButtonItem.action ?: @"(无)"];
+            [out appendFormat:@"  [返回按钮] title=%@ action=%@\n", ni.backBarButtonItem.title ?: @"(无)", ni.backBarButtonItem.action ? NSStringFromSelector(ni.backBarButtonItem.action) : @"(无)"];
     }
     for (UIViewController *c in vc.childViewControllers) walkBarButtons(c, depth + 1, out);
     if ([vc isKindOfClass:[UINavigationController class]]) {
@@ -362,7 +362,7 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             NSString *e = nil;
-            BOOL ok = navigateToSignPage(want, &e);
+            BOOL ok = navigateToSignPage(&e);
             if (ok) {
                 // 轮询重试：每0.6秒找一次，最多10次（覆盖页面2秒+加载时间）
                 pollAndClickButton(want, 10);
