@@ -623,6 +623,38 @@ static UIViewController *topPresentedVC(void) {
     return r;
 }
 
+// ===== v0.0.19：捕获并回放真实 op 值 =====
+// 诊断确认：裸建的签到页 op=0，tapOPAction: 内部按 op 分支会空转。
+// 通过 hook setOp_string:（参数按 NSInteger 位模式记录，绝不对它发消息——
+// 无论真实类型是标量还是对象，位透传都安全）捕获应用手动进入时设置的真实值，
+// 自动触发时若 op 为 0/nil 则回放。用户手动进一次签到页即可完成捕获。
+static NSInteger gCapOps[3];
+static int gCapOpCount = 0;
+
+static NSString *capOpsString(void) {
+    if (gCapOpCount == 0) return @"(未捕获，请手动进一次签到页)";
+    NSMutableString *s = [NSMutableString string];
+    for (int i = 0; i < gCapOpCount; i++) {
+        [s appendFormat:@"%ld ", (long)gCapOps[i]];
+    }
+    return s;
+}
+
+static NSInteger opForWant(NSString *want) {
+    // 第 1 个捕获值视为签到，第 2 个不同值视为签退
+    if ([want isEqualToString:@"签退"] && gCapOpCount >= 2) return gCapOps[1];
+    if (gCapOpCount >= 1) return gCapOps[0];
+    return 0;
+}
+
+// 回放 op 值：KVC 对标量属性自动装箱/拆箱；若实为对象属性则再试字符串
+static void trySetOpValue(UIViewController *vc, NSInteger v) {
+    if (v == 0 || !vc) return;
+    @try { [vc setValue:@(v) forKey:@"op_string"]; return; } @catch (NSException *e) {}
+    @try { [vc setValue:[NSString stringWithFormat:@"%ld", (long)v] forKey:@"op_string"]; }
+    @catch (NSException *e) {}
+}
+
 // v0.0.17：彻底放弃直接调 tapOPAction:。
 // 用户反馈 v0.0.16 触发后"关闭弹窗就点不动签到按钮，重启应用才恢复"，
 // 推断：tapOPAction: 内部会弹框/改内部状态，与我们 3 秒后弹的结果 alert
@@ -692,9 +724,10 @@ static NSString *fireSignSafely(void) {
         how = [NSString stringWithFormat:@"异常: %@", e.reason ?: @"未知"];
     }
     // 状态写剪贴板（覆盖式）
-    NSString *state = [NSString stringWithFormat:@"[QRHook signin] how=%@ loading=%@ op=%@\n",
+    NSString *state = [NSString stringWithFormat:
+        @"[QRHook signin] how=%@ loading=%@ op=%@ capturedOps=%@\n",
         how, [vc valueForKey:@"signIsLoading"] ?: @"nil",
-        ([vc valueForKey:@"op_string"] ?: @"nil")];
+        ([vc valueForKey:@"op_string"] ?: @"nil"), capOpsString()];
     [[UIPasteboard generalPasteboard] setString:state];
     return how;
 }
@@ -739,10 +772,11 @@ static void pollSignAfterFire(NSString *want, NSString *how, int remaining) {
     // 超时：HUD + 剪贴板（不弹 alert）
     UIViewController *vc = topSignVC();
     NSString *state = [NSString stringWithFormat:
-        @"[QRHook signin超时] want=%@ how=%@ loading=%@ op=%@ 残留弹窗=%@\n",
+        @"[QRHook signin超时] want=%@ how=%@ loading=%@ op=%@ capturedOps=%@ 残留弹窗=%@\n",
         want, how,
         vc ? ([vc valueForKey:@"signIsLoading"] ?: @"nil") : @"(vc无)",
         vc ? ([vc valueForKey:@"op_string"] ?: @"nil") : @"",
+        capOpsString(),
         NSStringFromClass([topPresentedVC() class])];
     [[UIPasteboard generalPasteboard] setString:state];
     showHUD(@"未捕获结果，状态已复制到剪贴板，请发我", 3.5);
@@ -772,6 +806,13 @@ static void waitThenFire(NSString *want, int remaining) {
                        dispatch_get_main_queue(), ^{ waitThenFire(want, remaining - 1); });
         return;
     }
+    // v0.0.19：op 为 0/nil 时回放捕获到的真实 op（裸建 VC 不会自带 op）
+    id curOp = nil;
+    @try { curOp = [vc valueForKey:@"op_string"]; } @catch (NSException *e) {}
+    BOOL opEmpty = (curOp == nil ||
+                    ([curOp isKindOfClass:[NSNumber class]] && [(NSNumber *)curOp integerValue] == 0) ||
+                    ([curOp isKindOfClass:[NSString class]] && [(NSString *)curOp integerValue] == 0));
+    if (opEmpty) trySetOpValue(vc, opForWant(want));
     NSString *how = fireSignSafely();
     showHUD([NSString stringWithFormat:@"已触发「%@」打卡 %@", want, how], 3.0);
     pollSignAfterFire(want, how, 16);
@@ -897,6 +938,18 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
 // 注意：绝不 hook sendRequestByType:IP: —— 其 IP: 参数类型未知，
 // 对非对象参数发 isKindOfClass: 会 EXC_BAD_ACCESS 闪退（v0.0.14 教训）。
 %hook YXAppSignInViewController
+- (void)setOp_string:(NSInteger)op {
+    // 按位记录，不对参数发消息（真实类型未知，标量/对象均安全透传）
+    if (op != 0) {
+        BOOL have = NO;
+        for (int i = 0; i < gCapOpCount; i++) {
+            if (gCapOps[i] == op) { have = YES; break; }
+        }
+        if (!have && gCapOpCount < 3) gCapOps[gCapOpCount++] = op;
+    }
+    %orig;
+}
+
 - (void)signInOrOutSuccessResult:(id)result {
     gSignResultOK = YES;
     showHUD(@"签到/签退成功", 3.0);
