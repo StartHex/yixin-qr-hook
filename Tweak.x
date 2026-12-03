@@ -14,6 +14,46 @@ static UIViewController *rootViewController(void) {
     return scene.windows.firstObject.rootViewController;
 }
 
+// ===== 轻量 HUD：顶部浮条，自动消失，不挡易信自己的弹窗 =====
+
+static void showHUD(NSString *msg, NSTimeInterval dur) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *window = nil;
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) {
+                for (UIWindow *w in ((UIWindowScene *)s).windows) {
+                    if (w.isKeyWindow) { window = w; break; }
+                }
+            }
+            if (window) break;
+        }
+        if (!window) return;
+        CGFloat cw = window.bounds.size.width - 40;
+        UILabel *lbl = [[UILabel alloc] init];
+        lbl.text = msg;
+        lbl.textColor = UIColor.whiteColor;
+        lbl.font = [UIFont systemFontOfSize:13];
+        lbl.numberOfLines = 5;
+        [lbl sizeToFit];
+        CGSize ls = lbl.frame.size;
+        lbl.frame = CGRectMake(14, 9, MIN(ls.width, cw - 28), ls.height);
+
+        UIView *container = [[UIView alloc] initWithFrame:CGRectMake(20, 60, cw, ls.height + 18)];
+        container.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.88];
+        container.layer.cornerRadius = 12;
+        [container addSubview:lbl];
+        container.alpha = 0;
+        [window addSubview:container];
+        [UIView animateWithDuration:0.25 animations:^{ container.alpha = 1; }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(dur * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.3 animations:^{ container.alpha = 0; }
+                completion:^(BOOL f) { [container removeFromSuperview]; }];
+        });
+    });
+}
+
+// 需要用户阅读/操作的失败提示仍用 alert
 static void showTopAlert(NSString *title, NSString *msg) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIViewController *top = rootViewController();
@@ -26,7 +66,7 @@ static void showTopAlert(NSString *title, NSString *msg) {
     });
 }
 
-// ===== 诊断：callOncon://diag → 抓当前页面的 VC 树 + 所有按钮(含导航栏按钮) + WebView =====
+// ===== 诊断：callOncon://diag =====
 
 static void collectVCTree(UIViewController *vc, int depth, NSMutableString *out) {
     for (int i = 0; i < depth; i++) [out appendFormat:@"  "];
@@ -42,7 +82,6 @@ static void collectVCTree(UIViewController *vc, int depth, NSMutableString *out)
     }
 }
 
-// 递归查所有 presented VC（弹窗、模态）
 static void collectPresented(UIViewController *vc, NSMutableString *out) {
     UIViewController *p = vc.presentedViewController;
     while (p) {
@@ -64,7 +103,6 @@ static UITabBarController *findTabBarController(void) {
     return nil;
 }
 
-// 在所有 window / 所有 VC 树中搜索指定类的现成实例
 static UIViewController *findExistingVC(Class cls) {
     if (!cls) return nil;
     UITabBarController *tab = findTabBarController();
@@ -78,7 +116,6 @@ static UIViewController *findExistingVC(Class cls) {
                 if ([c isKindOfClass:cls]) return c;
             }
         }
-        // 也检查导航栈顶当前 presented 的
         UIViewController *p = [(UINavigationController *)tvc presentedViewController];
         if (p && [p isKindOfClass:cls]) return p;
     }
@@ -92,16 +129,20 @@ static void walkViews(UIView *v, int depth, NSMutableString *out) {
     gWalkCount++;
     for (int i = 0; i < depth; i++) [out appendFormat:@"  "];
     NSString *cls = NSStringFromClass(v.class);
-    if ([v isKindOfClass:[UIButton class]]) {
-        UIButton *b = (UIButton *)v;
-        NSString *title = [b titleForState:UIControlStateNormal] ?: b.currentTitle ?: @"";
+    if ([v isKindOfClass:[UIControl class]]) {
+        UIControl *c = (UIControl *)v;
+        NSString *t = @"";
+        if ([c isKindOfClass:[UIButton class]]) {
+            t = [c titleForState:UIControlStateNormal] ?: @"";
+        }
+        if (!t.length) t = c.accessibilityLabel ?: @"";
         NSMutableString *acts = [NSMutableString string];
-        for (id t in b.allTargets) {
-            for (NSString *a in [b actionsForTarget:t forControlEvent:UIControlEventTouchUpInside]) {
-                [acts appendFormat:@"%@(%@) ", a, NSStringFromClass([t class])];
+        for (id tg in c.allTargets) {
+            for (NSString *a in [c actionsForTarget:tg forControlEvent:UIControlEventTouchUpInside]) {
+                [acts appendFormat:@"%@(%@) ", a, NSStringFromClass([tg class])];
             }
         }
-        [out appendFormat:@"%@ [按钮 '%@' -> %@]\n", cls, title, acts];
+        [out appendFormat:@"%@ [UIControl '%@' -> %@]\n", cls, t, acts];
     } else if ([v isKindOfClass:[UILabel class]]) {
         NSString *txt = ((UILabel *)v).text ?: @"";
         if (txt.length > 30) txt = [txt substringToIndex:30];
@@ -117,7 +158,6 @@ static void walkViews(UIView *v, int depth, NSMutableString *out) {
     for (UIView *s in v.subviews) walkViews(s, depth + 1, out);
 }
 
-// 抓导航栏 UIBarButtonItem（diag 之前漏了这类按钮！）
 static void walkBarButtons(UIViewController *vc, int depth, NSMutableString *out) {
     for (int i = 0; i < depth; i++) [out appendFormat:@"  "];
     [out appendFormat:@"%@:\n", NSStringFromClass(vc.class)];
@@ -151,13 +191,13 @@ static void runDiagnostics(void) {
             for (UIViewController *tvc in tab.viewControllers) walkBarButtons(tvc, 0, bb);
             [msg appendFormat:@"导航栏按钮:\n%@\n", bb];
         }
-        [msg appendString:@"\n视图按钮/文本/WebView:\n"];
+        [msg appendString:@"\n视图控件/文本/WebView:\n"];
         gWalkCount = 0;
         UIWindow *window = root.view.window;
         if (window) walkViews(window, 0, msg);
         if (gWalkCount >= 500) [msg appendString:@"\n...(视图过多，已截断)"];
         [[UIPasteboard generalPasteboard] setString:msg];
-        showTopAlert(@"QRHook 诊断完成", [NSString stringWithFormat:@"已复制 %u 个视图信息到剪贴板\n\n当前顶层: %@", gWalkCount, tree]);
+        showHUD([NSString stringWithFormat:@"诊断完成，已复制 %u 项（剪贴板）", gWalkCount], 3.0);
     });
 }
 
@@ -171,7 +211,6 @@ static BOOL isQRRoute(NSURL *url) {
     return [h caseInsensitiveCompare:@"qr"] == NSOrderedSame || [p hasPrefix:@"/qr"];
 }
 
-// 验证当前顶层是否是扫码页
 static BOOL topIsScanPage(void) {
     UIViewController *vc = findExistingVC(NSClassFromString(@"YXQRCodeMainViewController"));
     return vc != nil;
@@ -182,7 +221,6 @@ static void tryNavigateScan(int remaining);
 static void tryNavigateScan(int remaining) {
     UIViewController *existing = findExistingVC(NSClassFromString(@"YXQRCodeMainViewController"));
     if (existing) {
-        // 已有现成实例：切到它所在 tab，pop 到它
         UITabBarController *tab = findTabBarController();
         UINavigationController *nav = existing.navigationController;
         if (tab && nav) {
@@ -190,11 +228,10 @@ static void tryNavigateScan(int remaining) {
             if (idx != NSNotFound) tab.selectedIndex = idx;
             [nav popToViewController:existing animated:NO];
         }
-        showTopAlert(@"QRHook 已跳转扫码页", @"callOncon://qr");
+        showHUD(@"已跳转扫码页", 2.0);
         return;
     }
 
-    // 没有现成实例 → 找消息列表所在 tab，裸 push 新实例，然后验证
     Class scanClass = NSClassFromString(@"YXQRCodeMainViewController");
     Class listClass = NSClassFromString(@"IMDialogListViewController");
     UITabBarController *tab = findTabBarController();
@@ -209,7 +246,7 @@ static void tryNavigateScan(int remaining) {
                     if ([vc isKindOfClass:listClass]) { hasList = YES; break; }
                 }
             } else {
-                hasList = YES; // 找不到列表类就取第一个 tab 兜底
+                hasList = YES;
             }
             if (!hasList) continue;
             NSUInteger idx = [tab.viewControllers indexOfObject:tvc];
@@ -220,20 +257,18 @@ static void tryNavigateScan(int remaining) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 [weakNav pushViewController:scan animated:NO];
-                // push 后 1.5 秒验证是否真的到了扫码页
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
                     if (topIsScanPage()) {
-                        showTopAlert(@"QRHook 已跳转扫码页", @"callOncon://qr");
+                        showHUD(@"已跳转扫码页", 2.0);
                     } else {
-                        // 失败重试（裸 init 可能无效，需要确认扫码页的创建方式）
                         if (remaining > 0) {
                             tryNavigateScan(remaining - 1);
                         } else {
                             showTopAlert(@"QRHook 跳转失败",
                                 @"裸实例化 YXQRCodeMainViewController 后页面未生效。\n"
                                 "请手动点开一次扫一扫，然后 Safari 输入 callOncon://diag，"
-                                "把剪贴板内容发我（新版 diag 已包含导航栏按钮）。");
+                                "把剪贴板内容发我。");
                         }
                     }
                 });
@@ -247,50 +282,87 @@ static void tryNavigateScan(int remaining) {
     }
 }
 
-// ===== 签到/签退：轮询重试版 =====
+// ===== 签到/签退：通用控件查找（支持自定义控件） =====
 
-static UIButton *findButtonTitled(UIView *v, NSString *kw) {
-    if ([v isKindOfClass:[UIButton class]]) {
-        NSString *t = [(UIButton *)v titleForState:UIControlStateNormal] ?: @"";
-        if ([t containsString:kw]) return (UIButton *)v;
+static NSString *controlTitle(UIControl *c) {
+    if ([c isKindOfClass:[UIButton class]]) {
+        NSString *t = [(UIButton *)c titleForState:UIControlStateNormal] ?: @"";
+        if (t.length) return t;
+    }
+    return c.accessibilityLabel ?: @"";
+}
+
+// 第一优先：UIControl 自身的 title / accessibilityLabel 匹配
+static UIControl *findControlSelfMatch(UIView *v, NSString *kw) {
+    if ([v isKindOfClass:[UIControl class]]) {
+        NSString *t = controlTitle((UIControl *)v);
+        if (t.length && [t containsString:kw]) return (UIControl *)v;
     }
     for (UIView *s in v.subviews) {
-        UIButton *r = findButtonTitled(s, kw);
+        UIControl *r = findControlSelfMatch(s, kw);
         if (r) return r;
     }
     return nil;
 }
 
-// 收集页面上所有按钮标题（失败诊断用）
-static void collectButtonTitles(UIView *v, NSMutableString *out) {
-    if ([v isKindOfClass:[UIButton class]]) {
-        NSString *t = [(UIButton *)v titleForState:UIControlStateNormal] ?: @"";
-        if (t.length) [out appendFormat:@"'%@' ", t];
+// 第二优先：UILabel 文字匹配 → 沿 superview 向上找最近的 UIControl（自定义按钮场景）
+static UIControl *findControlViaLabel(UIView *v, NSString *kw) {
+    if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)v).text ?: @"";
+        if (t.length && [t containsString:kw]) {
+            UIView *p = v.superview;
+            for (int i = 0; i < 8 && p; i++) {
+                if ([p isKindOfClass:[UIControl class]]) return (UIControl *)p;
+                p = p.superview;
+            }
+        }
     }
-    for (UIView *s in v.subviews) collectButtonTitles(s, out);
+    for (UIView *s in v.subviews) {
+        UIControl *r = findControlViaLabel(s, kw);
+        if (r) return r;
+    }
+    return nil;
 }
 
-static void pollAndClickButton(NSString *want, int remaining) {
+static UIControl *findSignControl(UIView *root, NSString *kw) {
+    UIControl *c = findControlSelfMatch(root, kw);
+    if (c) return c;
+    return findControlViaLabel(root, kw);
+}
+
+// 失败诊断：列出页面上的 UIControl 和 UILabel 文本
+static void collectControlInfo(UIView *v, NSMutableString *out) {
+    if ([v isKindOfClass:[UIControl class]]) {
+        NSString *t = controlTitle((UIControl *)v);
+        [out appendFormat:@"[控件:%@ '%@'] ", NSStringFromClass(v.class), t];
+    } else if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)v).text ?: @"";
+        if (t.length) [out appendFormat:@"[文本:'%@'] ", t];
+    }
+    for (UIView *s in v.subviews) collectControlInfo(s, out);
+}
+
+static void pollAndClickControl(NSString *want, int remaining) {
     UIViewController *root = rootViewController();
     if (!root || !root.view.window) {
         if (remaining > 0) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ pollAndClickButton(want, remaining - 1); });
+                           dispatch_get_main_queue(), ^{ pollAndClickControl(want, remaining - 1); });
         }
         return;
     }
-    UIButton *btn = findButtonTitled(root.view.window, want);
+    UIControl *btn = findSignControl(root.view.window, want);
     if (btn) {
         [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
-        showTopAlert(@"QRHook 已自动点击", [NSString stringWithFormat:@"「%@」按钮", want]);
+        showHUD([NSString stringWithFormat:@"已自动点击「%@」", want], 2.5);
     } else if (remaining > 0) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ pollAndClickButton(want, remaining - 1); });
+                       dispatch_get_main_queue(), ^{ pollAndClickControl(want, remaining - 1); });
     } else {
         NSMutableString *found = [NSMutableString string];
-        collectButtonTitles(root.view.window, found);
+        collectControlInfo(root.view.window, found);
         showTopAlert(@"QRHook 未找到按钮",
-            [NSString stringWithFormat:@"重试 10 次(约7秒)仍未找到「%@」按钮。\n页面上现有按钮: %@\n若列表为空，说明按钮是自定义控件不是 UIButton，请停在签到页后 Safari 输入 callOncon://diag 发我结果。", want, found.length ? found : @"(无)"]);
+            [NSString stringWithFormat:@"重试 10 次仍未找到「%@」。\n页面上现有控件/文本: %@\n若为空，请停在签到页后 Safari 输入 callOncon://diag 发我结果。", want, found.length ? found : @"(无)"]);
     }
 }
 
@@ -353,7 +425,6 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
         }
         return YES;
     }
-    // 签到/签退路由
     NSString *want = nil;
     if ([host isEqualToString:@"signin"] || [host isEqualToString:@"checkin"] || [host isEqualToString:@"qiandao"]) {
         want = @"签到";
@@ -366,8 +437,7 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
             NSString *e = nil;
             BOOL ok = navigateToSignPage(&e);
             if (ok) {
-                // 轮询重试：每0.6秒找一次，最多10次（覆盖页面2秒+加载时间）
-                pollAndClickButton(want, 10);
+                pollAndClickControl(want, 10);
             } else {
                 showTopAlert(@"QRHook 跳转失败", e);
             }
@@ -381,7 +451,7 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
     if (isQRRoute(url)) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            tryNavigateScan(2); // 最多重试 2 轮
+            tryNavigateScan(2);
         });
         if (gOrigOpenURLIMP) {
             return ((BOOL(*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))gOrigOpenURLIMP)
@@ -410,22 +480,7 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
 }
 %end
 
-// ===== 扫码捕获（保留） =====
-
-static void showQRAlert(NSString *url) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[UIPasteboard generalPasteboard] setString:url];
-        UIViewController *top = rootViewController();
-        while (top.presentedViewController) top = top.presentedViewController;
-        if (!top) return;
-        UIAlertController *ac = [UIAlertController
-            alertControllerWithTitle:@"QRHook 已捕获扫码结果"
-            message:[NSString stringWithFormat:@"%@\n\n(URL 已复制到剪贴板)", url]
-            preferredStyle:UIAlertControllerStyleAlert];
-        [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-        [top presentViewController:ac animated:YES completion:nil];
-    });
-}
+// ===== 扫码捕获：只复制 + 顶部轻提示，不挡易信自己的确认弹窗 =====
 
 %hook AVMetadataMachineReadableCodeObject
 - (NSString *)stringValue {
@@ -435,7 +490,10 @@ static void showQRAlert(NSString *url) {
         if (![v isEqualToString:lastQR] || (now - lastQRTS) > 3.0) {
             lastQR = v;
             lastQRTS = now;
-            showQRAlert(v);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[UIPasteboard generalPasteboard] setString:v];
+            });
+            showHUD(@"已捕获扫码结果（剪贴板已复制），易信可继续确认", 3.0);
         }
     }
     return v;
