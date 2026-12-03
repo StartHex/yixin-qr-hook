@@ -285,6 +285,10 @@ static void tryNavigateScan(int remaining) {
 
 // ===== 签到/签退：通用控件查找（支持自定义控件） =====
 
+static NSString *norm(NSString *s) {
+    return [(s ?: @"") stringByReplacingOccurrencesOfString:@" " withString:@""];
+}
+
 static NSString *controlTitle(UIControl *c) {
     if ([c isKindOfClass:[UIButton class]]) {
         NSString *t = [(UIButton *)c titleForState:UIControlStateNormal] ?: @"";
@@ -294,23 +298,29 @@ static NSString *controlTitle(UIControl *c) {
 }
 
 // 第一优先：UIControl 自身的 title / accessibilityLabel 匹配
-static UIControl *findControlSelfMatch(UIView *v, NSString *kw) {
+static BOOL textMatch(NSString *t, NSString *kw, BOOL exact) {
+    if (!t.length) return NO;
+    if (exact) return [norm(t) isEqualToString:kw];
+    return [norm(t) containsString:kw];
+}
+
+static UIControl *findControlSelfMatch(UIView *v, NSString *kw, BOOL exact) {
     if ([v isKindOfClass:[UIControl class]]) {
         NSString *t = controlTitle((UIControl *)v);
-        if (t.length && [t containsString:kw]) return (UIControl *)v;
+        if (textMatch(t, kw, exact)) return (UIControl *)v;
     }
     for (UIView *s in v.subviews) {
-        UIControl *r = findControlSelfMatch(s, kw);
+        UIControl *r = findControlSelfMatch(s, kw, exact);
         if (r) return r;
     }
     return nil;
 }
 
 // 第二优先：UILabel 文字匹配 → 沿 superview 向上找最近的 UIControl（自定义按钮场景）
-static UIControl *findControlViaLabel(UIView *v, NSString *kw) {
+static UIControl *findControlViaLabel(UIView *v, NSString *kw, BOOL exact) {
     if ([v isKindOfClass:[UILabel class]]) {
         NSString *t = ((UILabel *)v).text ?: @"";
-        if (t.length && [t containsString:kw]) {
+        if (textMatch(t, kw, exact)) {
             UIView *p = v.superview;
             for (int i = 0; i < 8 && p; i++) {
                 if ([p isKindOfClass:[UIControl class]]) return (UIControl *)p;
@@ -319,16 +329,16 @@ static UIControl *findControlViaLabel(UIView *v, NSString *kw) {
         }
     }
     for (UIView *s in v.subviews) {
-        UIControl *r = findControlViaLabel(s, kw);
+        UIControl *r = findControlViaLabel(s, kw, exact);
         if (r) return r;
     }
     return nil;
 }
 
-static UIControl *findSignControl(UIView *root, NSString *kw) {
-    UIControl *c = findControlSelfMatch(root, kw);
+static UIControl *findSignControl(UIView *root, NSString *kw, BOOL exact) {
+    UIControl *c = findControlSelfMatch(root, kw, exact);
     if (c) return c;
-    return findControlViaLabel(root, kw);
+    return findControlViaLabel(root, kw, exact);
 }
 
 // ===== 第三阶段：UIView + Tap 手势结构（易信签到按钮就是这种） =====
@@ -368,13 +378,13 @@ static BOOL fireTapGestures(UIView *v) {
     return fired;
 }
 
-static UIView *findLabelMatching(UIView *v, NSString *kw) {
+static UIView *findLabelMatching(UIView *v, NSString *kw, BOOL exact) {
     if ([v isKindOfClass:[UILabel class]]) {
         NSString *t = ((UILabel *)v).text ?: @"";
-        if (t.length && [t containsString:kw]) return v;
+        if (textMatch(t, kw, exact)) return v;
     }
     for (UIView *s in v.subviews) {
-        UIView *r = findLabelMatching(s, kw);
+        UIView *r = findLabelMatching(s, kw, exact);
         if (r) return r;
     }
     return nil;
@@ -392,19 +402,19 @@ static void collectControlInfo(UIView *v, NSMutableString *out) {
     for (UIView *s in v.subviews) collectControlInfo(s, out);
 }
 
-static void pollAndClickControl(NSString *want, int remaining) {
+static void pollAndClickControl(NSString *want, BOOL exact, int remaining) {
     UIViewController *root = rootViewController();
     if (!root || !root.view.window) {
         if (remaining > 0) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ pollAndClickControl(want, remaining - 1); });
+                           dispatch_get_main_queue(), ^{ pollAndClickControl(want, exact, remaining - 1); });
         }
         return;
     }
     UIView *windowView = root.view.window;
 
     // 阶段 1+2：UIControl 自身匹配 / UILabel 向上找 UIControl
-    UIControl *btn = findSignControl(windowView, want);
+    UIControl *btn = findSignControl(windowView, want, exact);
     if (btn) {
         [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
         showHUD([NSString stringWithFormat:@"已自动点击「%@」(UIControl)", want], 2.5);
@@ -412,7 +422,7 @@ static void pollAndClickControl(NSString *want, int remaining) {
     }
 
     // 阶段 3：找到匹配的 UILabel，向上找带 Tap 手势的祖先视图
-    UIView *lbl = findLabelMatching(windowView, want);
+    UIView *lbl = findLabelMatching(windowView, want, exact);
     if (lbl) {
         UIView *p = lbl.superview;
         UIView *tapView = nil;
@@ -451,7 +461,7 @@ static void pollAndClickControl(NSString *want, int remaining) {
             static NSString *lastChain = nil;
             lastChain = chain;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ pollAndClickControl(want, remaining - 1); });
+                           dispatch_get_main_queue(), ^{ pollAndClickControl(want, exact, remaining - 1); });
             return;
         }
         NSMutableString *found = [NSMutableString string];
@@ -463,7 +473,7 @@ static void pollAndClickControl(NSString *want, int remaining) {
 
     if (remaining > 0) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ pollAndClickControl(want, remaining - 1); });
+                       dispatch_get_main_queue(), ^{ pollAndClickControl(want, exact, remaining - 1); });
         return;
     }
     NSMutableString *found = [NSMutableString string];
@@ -531,6 +541,18 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
         }
         return YES;
     }
+    // PC 登录确认：callOncon://confirm → 当前页面找「登录」按钮自动点击
+    if ([host isEqualToString:@"confirm"] || [host isEqualToString:@"login"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            pollAndClickControl(@"登录", YES, 10);
+        });
+        if (gOrigOpenURLIMP) {
+            return ((BOOL(*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))gOrigOpenURLIMP)
+                (self, _cmd, application, url, options);
+        }
+        return YES;
+    }
     NSString *want = nil;
     if ([host isEqualToString:@"signin"] || [host isEqualToString:@"checkin"] || [host isEqualToString:@"qiandao"]) {
         want = @"签到";
@@ -543,7 +565,7 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
             NSString *e = nil;
             BOOL ok = navigateToSignPage(&e);
             if (ok) {
-                pollAndClickControl(want, 10);
+                pollAndClickControl(want, NO, 10);
             } else {
                 showTopAlert(@"QRHook 跳转失败", e);
             }
@@ -599,7 +621,12 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
             dispatch_async(dispatch_get_main_queue(), ^{
                 [[UIPasteboard generalPasteboard] setString:v];
             });
-            showHUD(@"已捕获扫码结果（剪贴板已复制），易信可继续确认", 3.0);
+            showHUD(@"已捕获扫码结果（剪贴板已复制）", 2.5);
+            // 自动确认 PC 登录：轮询等确认页出现（最多15秒），「登录」按钮出现即点
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                pollAndClickControl(@"登录", YES, 25);
+            });
         }
     }
     return v;
