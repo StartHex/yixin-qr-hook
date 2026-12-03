@@ -577,40 +577,82 @@ static UIViewController *topSignVC(void) {
     return root;
 }
 
-// v0.0.16：直接调用 VC 的打卡 action tapOPAction: 并传 signImageView 作为 sender。
-// 这是应用自己的按钮点击方法（诊断 65 个方法里明确存在），最可靠。
-// v0.0.15 改成"找 signImageView 手势 + tapOPAction:nil"是错的：
-//   signImageView 是 UIImageView，无 Tap 手势也无 UIControl 事件，
-//   而 tapOPAction: 传 nil 内部不认 sender → 什么都不做 → 没打卡。
-// v0.0.14 的闪退是 sendRequestByType:IP: hook 导致，与 tapOPAction: 无关。
-// 全程 @try 包裹，并把结果写剪贴板辅助诊断。
+// 最顶层被 present 的 VC（用于检测/清理残留弹窗）
+static UIViewController *topPresentedVC(void) {
+    UIViewController *r = rootViewController();
+    while (r && r.presentedViewController) r = r.presentedViewController;
+    return r;
+}
+
+// v0.0.17：彻底放弃直接调 tapOPAction:。
+// 用户反馈 v0.0.16 触发后"关闭弹窗就点不动签到按钮，重启应用才恢复"，
+// 推断：tapOPAction: 内部会弹框/改内部状态，与我们 3 秒后弹的结果 alert
+// 打架，留下隐形弹窗挡住页面。改为：
+//   1. 走真实点击路径：从 signImageView 沿祖先链逐层找 UITapGestureRecognizer 触发；
+//   2. 兜底 UIControl 事件；
+//   3. 都没有就把手势链诊断信息写剪贴板。
+static NSString *dumpGestureChain(UIView *v) {
+    NSMutableString *out = [NSMutableString string];
+    UIView *cur = v;
+    int depth = 0;
+    while (cur && depth < 8) {
+        NSArray *grs = cur.gestureRecognizers;
+        for (UIGestureRecognizer *g in grs) {
+            [out appendFormat:@"%@@%@ → ", NSStringFromClass([g class]), NSStringFromClass([cur class])];
+            NSArray *targets = nil;
+            @try { targets = [g valueForKey:@"_targets"]; } @catch (NSException *e) {}
+            for (id ta in targets) {
+                id t = nil; NSString *a = nil;
+                @try { t = [ta valueForKey:@"_target"]; a = [ta valueForKey:@"_action"]; }
+                @catch (NSException *e) {}
+                if (t) [out appendFormat:@"%@.%@ ", NSStringFromClass([t class]), a ?: @"?"];
+            }
+            [out appendString:@"| "];
+        }
+        cur = cur.superview;
+        depth++;
+    }
+    return out.length ? out : @"(整条祖先链都无手势)";
+}
+
 static NSString *fireSignSafely(void) {
     UIViewController *vc = topSignVC();
     if (!vc) return @"未找到签到页 VC";
-    NSString *how = @"未找到可触发的打卡方法";
+    NSString *how = @"";
     @try {
         id signImg = nil;
         @try { signImg = [vc valueForKey:@"signImageView"]; } @catch (NSException *e) {}
-        if (!signImg) signImg = vc.view;
-        if ([vc respondsToSelector:@selector(tapOPAction:)]) {
-            gSignResultOK = NO;
-            ((void (*)(id, SEL, id))objc_msgSend)(vc, @selector(tapOPAction:), signImg);
-            how = [NSString stringWithFormat:@"tapOPAction:(sender=%@)",
-                   NSStringFromClass([signImg class])];
-        } else {
-            // 兜底：手势 / UIControl
-            if ([signImg isKindOfClass:[UIView class]]) {
-                if (fireTapGestures((UIView *)signImg)) how = @"signImageView 手势";
-                else if ([signImg isKindOfClass:[UIControl class]]) {
-                    [(UIControl *)signImg sendActionsForControlEvents:UIControlEventTouchUpInside];
-                    how = @"UIControl 事件";
-                }
+        if (![signImg isKindOfClass:[UIView class]]) signImg = vc.view;
+
+        // 1) 祖先链逐层找 Tap 手势（真实点击路径）
+        UIView *cur = (UIView *)signImg;
+        for (int hop = 0; cur && hop < 8; hop++) {
+            if (fireTapGestures(cur)) {
+                how = [NSString stringWithFormat:@"手势触发(hop=%d,%@)", hop, NSStringFromClass([cur class])];
+                break;
             }
+            cur = cur.superview;
+        }
+        // 2) 兜底：祖先链上的 UIControl 事件
+        if (!how.length) {
+            cur = (UIView *)signImg;
+            for (int hop = 0; cur && hop < 8; hop++) {
+                if ([cur isKindOfClass:[UIControl class]]) {
+                    [(UIControl *)cur sendActionsForControlEvents:UIControlEventTouchUpInside];
+                    how = [NSString stringWithFormat:@"UIControl事件(hop=%d,%@)", hop, NSStringFromClass([cur class])];
+                    break;
+                }
+                cur = cur.superview;
+            }
+        }
+        // 3) 都失败：记录手势链诊断
+        if (!how.length) {
+            how = [NSString stringWithFormat:@"无手势/控件可触发：%@", dumpGestureChain((UIView *)signImg)];
         }
     } @catch (NSException *e) {
         how = [NSString stringWithFormat:@"异常: %@", e.reason ?: @"未知"];
     }
-    // 触发后把页面状态写剪贴板（覆盖式，便于回传诊断）
+    // 状态写剪贴板（覆盖式）
     NSString *state = [NSString stringWithFormat:@"[QRHook signin] how=%@ loading=%@ op=%@\n",
         how, [vc valueForKey:@"signIsLoading"] ?: @"nil",
         ([vc valueForKey:@"op_string"] ?: @"nil")];
@@ -623,6 +665,50 @@ static BOOL signResultPageAppeared(void) {
     return findExistingVC(NSClassFromString(@"YXAppSignResultViewController")) != nil;
 }
 
+// 触发后的结果轮询：
+//  - 捕获成功回调 / 结果页 → 成功；
+//  - 若应用自己弹了 UIAlertController（选择框等），自动点里面匹配的按钮；
+//  - 超时也只用 HUD + 剪贴板报告，绝不弹自己的 alert（避免与应用弹窗打架，
+//    v0.0.16 的"隐形弹窗挡按钮"就是这个原因）。
+static void pollSignAfterFire(NSString *want, NSString *how, int remaining) {
+    if (gSignResultOK) {
+        showHUD(@"签到/签退请求已被应用接受", 2.5);
+        return;
+    }
+    if (signResultPageAppeared()) {
+        showHUD(@"已进入签到结果页", 2.5);
+        return;
+    }
+    // 应用自己弹的对话框：在它的视图里找匹配按钮并点击
+    UIViewController *pres = topPresentedVC();
+    if ([pres isKindOfClass:[UIAlertController class]]) {
+        UIAlertController *ac = (UIAlertController *)pres;
+        UIControl *btn = findSignControl(ac.view, want, NO);
+        if (btn) {
+            [(UIControl *)btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+            showHUD([NSString stringWithFormat:@"已自动点击应用弹窗里的「%@」", want], 2.0);
+        } else if (!ac.preferredAction) {
+            // 不是匹配弹窗且无默认动作——可能是残留弹窗，记下来但不强关（等下一轮）
+            [ac dismissViewControllerAnimated:NO completion:nil];
+        }
+    }
+    if (remaining > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ pollSignAfterFire(want, how, remaining - 1); });
+        return;
+    }
+    // 超时：HUD + 剪贴板（不弹 alert）
+    UIViewController *vc = topSignVC();
+    NSString *state = [NSString stringWithFormat:
+        @"[QRHook signin超时] want=%@ how=%@ loading=%@ op=%@ 残留弹窗=%@\n",
+        want, how,
+        vc ? ([vc valueForKey:@"signIsLoading"] ?: @"nil") : @"(vc无)",
+        vc ? ([vc valueForKey:@"op_string"] ?: @"nil") : @"",
+        NSStringFromClass([topPresentedVC() class])];
+    [[UIPasteboard generalPasteboard] setString:state];
+    showHUD(@"未捕获结果，状态已复制到剪贴板，请发我", 3.5);
+}
+
 // 等待页面就绪 + 定位完成后触发，最多 30 次 ×0.6s ≈ 18 秒
 static void waitThenFire(NSString *want, int remaining) {
     UIViewController *vc = topSignVC();
@@ -633,7 +719,12 @@ static void waitThenFire(NSString *want, int remaining) {
         }
         return;
     }
-    // 先等 signImageView 就绪（viewDidLoad/setupImageOP 完成），否则 tapOPAction 无目标
+    // 先清掉可能残留的弹窗（v0.0.16 的"隐形弹窗挡按钮"残留）
+    UIViewController *pres = topPresentedVC();
+    if ([pres isKindOfClass:[UIAlertController class]]) {
+        [pres dismissViewControllerAnimated:NO completion:nil];
+    }
+    // 等 signImageView 就绪，且定位加载完成
     id signImg = nil;
     @try { signImg = [vc valueForKey:@"signImageView"]; } @catch (NSException *e) {}
     BOOL viewReady = (signImg != nil);
@@ -644,16 +735,7 @@ static void waitThenFire(NSString *want, int remaining) {
     }
     NSString *how = fireSignSafely();
     showHUD([NSString stringWithFormat:@"已触发「%@」打卡 %@", want, how], 3.0);
-    // 3 秒后检查成功回调或结果页
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (!gSignResultOK && !signResultPageAppeared()) {
-            showTopAlert(@"QRHook 结果待确认",
-                [NSString stringWithFormat:@"触发方式: %@\n未捕获成功回调/结果页。\n"
-                 "请先看页面是否已签到成功；若未成功，手动完成一次「%@」，"
-                 "再把 callOncon://diag 剪贴板发我。", how, want]);
-        }
-    });
+    pollSignAfterFire(want, how, 16);
 }
 
 static void startSignFlow(NSString *want, int remaining) {
