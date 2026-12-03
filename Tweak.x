@@ -6,6 +6,7 @@ static NSString *lastQR = nil;
 static NSTimeInterval lastQRTS = 0;
 static BOOL gSwizzled = NO;
 static IMP gOrigOpenURLIMP = NULL;
+static BOOL gSignResultOK = NO;
 
 static UIViewController *rootViewController(void) {
     UIWindowScene *scene = nil;
@@ -547,6 +548,106 @@ static BOOL navigateToSignPage(NSString **errOut) {
     return NO;
 }
 
+// ===== 签到/签退 v0.0.14：直接调用 VC 的真实按钮 action =====
+// 诊断结论：
+//   - 签到页没有任何标题含"签到"的按钮，唯一的"签到"是导航栏标题（UILabel），
+//     所以之前 findControl/pollAndClick 永远找不到 —— 这是根因。
+//   - YXAppSignInViewController 有 tapOPAction: 和 signImageView，
+//     这正是打卡按钮的真实点击 action；应用内部会自行处理定位/type/IP。
+//   - signIsLoading 在定位期间为 YES，需等它变 NO 再点。
+// 策略：进入签到页 → 等定位完成 → 直接调 tapOPAction: 模拟点打卡按钮。
+//       同时 hook sendRequestByType:IP: / signInOrOutSuccessResult: 记录参数与结果，
+//       若首次失败，剪贴板里会带上实际 type 供下一版精确复现。
+
+static NSInteger gLastTypeValue = -999;   // hook 捕获到的真实 type（整数位模式）
+static NSString *gLastOp = nil;           // op_string（"签到"/"签退"）
+
+static BOOL vcIsLoadingSign(UIViewController *vc) {
+    if (!vc) return NO;
+    NSNumber *n = nil;
+    @try { n = [vc valueForKey:@"signIsLoading"]; } @catch (NSException *e) {}
+    return n ? n.boolValue : NO;
+}
+
+// 找到签到 VC（导航栈里）
+static UIViewController *topSignVC(void) {
+    UIViewController *root = rootViewController();
+    while (root && root.presentedViewController) root = root.presentedViewController;
+    UIViewController *found = findExistingVC(NSClassFromString(@"YXAppSignInViewController"));
+    return found ?: root;
+}
+
+// 直接调用打卡按钮 action tapOPAction:，sender 用 signImageView（更贴近真实点击）
+static BOOL fireTapOPAction(void) {
+    UIViewController *vc = topSignVC();
+    if (!vc) return NO;
+    SEL sel = @selector(tapOPAction:);
+    if (![vc respondsToSelector:sel]) return NO;
+    id sender = nil;
+    @try { sender = [vc valueForKey:@"signImageView"]; } @catch (NSException *e) {}
+    if (!sender) sender = vc.view;
+    gSignResultOK = NO;
+    ((void (*)(id, SEL, id))objc_msgSend)(vc, sel, sender);
+    return YES;
+}
+
+// 尝试设置操作类型（签到/签退），用 KVC，属性不存在也不崩
+static void trySetOp(NSString *want) {
+    UIViewController *vc = topSignVC();
+    if (!vc) return;
+    NSString *op = [want isEqualToString:@"签退"] ? @"签退" : @"签到";
+    @try { [vc setValue:op forKey:@"op_string"]; } @catch (NSException *e) {}
+}
+
+// 等待定位加载完成后触发，最多 30 次 ×0.6s ≈ 18 秒
+static void waitThenFire(NSString *want, int remaining) {
+    UIViewController *vc = topSignVC();
+    BOOL loading = vcIsLoadingSign(vc);
+    if (loading && remaining > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ waitThenFire(want, remaining - 1); });
+        return;
+    }
+    trySetOp(want);
+    BOOL ok = fireTapOPAction();
+    if (ok) {
+        showHUD([NSString stringWithFormat:@"已触发「%@」打卡，等待结果…", want], 3.0);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!gSignResultOK) {
+                NSString *cap = [NSString stringWithFormat:
+                    @"已调用 tapOPAction: 但未捕获成功回调。\n"
+                    "捕获到的 type=%ld op=%@\n"
+                    "请先手动完成一次「%@」，让 tweak 抓到真实参数；"
+                    "若手动能成功，把 callOncon://diag 剪贴板发我。",
+                    (long)gLastTypeValue, gLastOp ?: @"(无)", want];
+                showTopAlert(@"QRHook 结果待确认", cap);
+            }
+        });
+    } else {
+        showTopAlert(@"QRHook 触发失败",
+            @"签到页没有 tapOPAction: 方法。请确认已进入签到页，并把 callOncon://diag 结果发我。");
+    }
+}
+
+static void startSignFlow(NSString *want, int remaining) {
+    NSString *e = nil;
+    BOOL ok = navigateToSignPage(&e);
+    if (!ok) {
+        if (remaining > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ startSignFlow(want, remaining - 1); });
+        } else {
+            showTopAlert(@"QRHook 跳转失败", e);
+        }
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        waitThenFire(want, 30);
+    });
+}
+
 // delegate 的 application:openURL:options: 替换实现
 static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url, NSDictionary *options) {
     NSString *host = (url.host ?: @"").lowercaseString;
@@ -579,13 +680,7 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
     if (want) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            NSString *e = nil;
-            BOOL ok = navigateToSignPage(&e);
-            if (ok) {
-                pollAndClickControl(want, NO, 30);
-            } else {
-                showTopAlert(@"QRHook 跳转失败", e);
-            }
+            startSignFlow(want, 3);
         });
         if (gOrigOpenURLIMP) {
             return ((BOOL(*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))gOrigOpenURLIMP)
@@ -648,4 +743,32 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
     }
     return v;
 }
+%end
+
+// ===== 签到/签退方法 hook：捕获真实参数 + 结果回写 =====
+// 参数类型不确定，type 用 NSInteger 接收（ARM64 上整数/指针同为 64 位，
+// 只按位记录、不做对象消息，%orig 原样透传，安全）。
+%hook YXAppSignInViewController
+
+- (void)sendRequestByType:(NSInteger)type IP:(id)ip {
+    gLastTypeValue = (NSInteger)type;
+    NSString *op = nil;
+    @try { op = [self valueForKey:@"op_string"]; } @catch (NSException *e) {}
+    if (op.length) gLastOp = [op copy];
+    NSString *ipStr = ([ip isKindOfClass:[NSString class]] && ((NSString *)ip).length) ? ip : @"(nil)";
+    NSString *cap = [NSString stringWithFormat:@"[QRHook] sendRequestByType type=%ld op=%@ IP=%@\n",
+                     (long)type, op ?: @"(nil)", ipStr];
+    NSString *prev = [[UIPasteboard generalPasteboard] string] ?: @"";
+    if (prev.length < 6000) {
+        [[UIPasteboard generalPasteboard] setString:[prev stringByAppendingString:cap]];
+    }
+    %orig;
+}
+
+- (void)signInOrOutSuccessResult:(id)result {
+    gSignResultOK = YES;
+    showHUD(@"签到/签退成功", 3.0);
+    %orig;
+}
+
 %end
