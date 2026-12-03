@@ -26,7 +26,7 @@ static void showTopAlert(NSString *title, NSString *msg) {
     });
 }
 
-// ===== 诊断：callOncon://diag → 抓当前页面的 VC 树 + 所有按钮 + WebView =====
+// ===== 诊断：callOncon://diag → 抓当前页面的 VC 树 + 所有按钮(含导航栏按钮) + WebView =====
 
 static void collectVCTree(UIViewController *vc, int depth, NSMutableString *out) {
     for (int i = 0; i < depth; i++) [out appendFormat:@"  "];
@@ -40,6 +40,49 @@ static void collectVCTree(UIViewController *vc, int depth, NSMutableString *out)
             collectVCTree(c, depth + 1, out);
         }
     }
+}
+
+// 递归查所有 presented VC（弹窗、模态）
+static void collectPresented(UIViewController *vc, NSMutableString *out) {
+    UIViewController *p = vc.presentedViewController;
+    while (p) {
+        [out appendFormat:@"[presented] %@\n", NSStringFromClass(p.class)];
+        collectVCTree(p, 1, out);
+        collectPresented(p, out);
+        p = p.presentedViewController;
+        if ([out length] > 8000) return;
+    }
+}
+
+static UITabBarController *findTabBarController(void) {
+    UIViewController *root = rootViewController();
+    if (!root) return nil;
+    if ([root isKindOfClass:[UITabBarController class]]) return (UITabBarController *)root;
+    for (UIViewController *c in root.childViewControllers) {
+        if ([c isKindOfClass:[UITabBarController class]]) return (UITabBarController *)c;
+    }
+    return nil;
+}
+
+// 在所有 window / 所有 VC 树中搜索指定类的现成实例
+static UIViewController *findExistingVC(Class cls) {
+    if (!cls) return nil;
+    UITabBarController *tab = findTabBarController();
+    if (!tab) return nil;
+    for (UIViewController *tvc in tab.viewControllers) {
+        if ([tvc isKindOfClass:cls]) return tvc;
+        if (![tvc isKindOfClass:[UINavigationController class]]) continue;
+        for (UIViewController *vc in [(UINavigationController *)tvc viewControllers]) {
+            if ([vc isKindOfClass:cls]) return vc;
+            for (UIViewController *c in vc.childViewControllers) {
+                if ([c isKindOfClass:cls]) return c;
+            }
+        }
+        // 也检查导航栈顶当前 presented 的
+        UIViewController *p = [(UINavigationController *)tvc presentedViewController];
+        if (p && [p isKindOfClass:cls]) return p;
+    }
+    return nil;
 }
 
 static int gWalkCount = 0;
@@ -65,11 +108,30 @@ static void walkViews(UIView *v, int depth, NSMutableString *out) {
         [out appendFormat:@"%@ [文本 '%@']\n", cls, txt];
     } else if ([v isKindOfClass:[WKWebView class]]) {
         WKWebView *wv = (WKWebView *)v;
-        [out appendFormat:@"%@ [WKWebView url=%@]\n", cls, wv.URL ?: @"(无)"];
+        [out appendFormat:@"%@ [WKWebView url=%@]\n", cls, wv.URL ?: @"(无)");
     } else {
         [out appendFormat:@"%@\n", cls];
     }
     for (UIView *s in v.subviews) walkViews(s, depth + 1, out);
+}
+
+// 抓导航栏 UIBarButtonItem（diag 之前漏了这类按钮！）
+static void walkBarButtons(UIViewController *vc, int depth, NSMutableString *out) {
+    for (int i = 0; i < depth; i++) [out appendFormat:@"  "];
+    [out appendFormat:@"%@:\n", NSStringFromClass(vc.class)];
+    UINavigationItem *ni = vc.navigationItem;
+    if (ni) {
+        for (UIBarButtonItem *bi in ni.leftBarButtonItems)
+            [out appendFormat:@"  [左导航按钮] title=%@ action=%@\n", bi.title ?: @"(无)", bi.action ?: @"(无)"];
+        for (UIBarButtonItem *bi in ni.rightBarButtonItems)
+            [out appendFormat:@"  [右导航按钮] title=%@ action=%@\n", bi.title ?: @"(无)", bi.action ?: @"(无)"];
+        if (ni.backBarButtonItem)
+            [out appendFormat:@"  [返回按钮] title=%@ action=%@\n", ni.backBarButtonItem.title ?: @"(无)", ni.backBarButtonItem.action ?: @"(无)"];
+    }
+    for (UIViewController *c in vc.childViewControllers) walkBarButtons(c, depth + 1, out);
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        for (UIViewController *c in [(UINavigationController *)vc viewControllers]) walkBarButtons(c, depth + 1, out);
+    }
 }
 
 static void runDiagnostics(void) {
@@ -79,16 +141,25 @@ static void runDiagnostics(void) {
         NSMutableString *msg = [NSMutableString stringWithFormat:@"=== DIAG %@ ===\n", [NSDate date]];
         NSMutableString *tree = [NSMutableString string];
         if (root) collectVCTree(root, 0, tree);
-        [msg appendFormat:@"VC树:\n%@\n\n视图按钮/文本/WebView:\n", tree];
+        collectPresented(root, tree);
+        [msg appendFormat:@"VC树:\n%@\n", tree];
+        UITabBarController *tab = findTabBarController();
+        if (tab) {
+            NSMutableString *bb = [NSMutableString string];
+            for (UIViewController *tvc in tab.viewControllers) walkBarButtons(tvc, 0, bb);
+            [msg appendFormat:@"导航栏按钮:\n%@\n", bb];
+        }
+        [msg appendString:@"\n视图按钮/文本/WebView:\n"];
         gWalkCount = 0;
         UIWindow *window = root.view.window;
         if (window) walkViews(window, 0, msg);
         if (gWalkCount >= 500) [msg appendString:@"\n...(视图过多，已截断)"];
         [[UIPasteboard generalPasteboard] setString:msg];
-        showTopAlert(@"QRHook 诊断完成", [NSString stringWithFormat:@"已复制 %u 个视图信息到剪贴板\n\nVC树:\n%@", gWalkCount, tree]);
+        showTopAlert(@"QRHook 诊断完成", [NSString stringWithFormat:@"已复制 %u 个视图信息到剪贴板\n\n当前顶层: %@", gWalkCount, tree]);
     });
 }
 
+// ===== 扫码跳转：callOncon://qr =====
 
 static BOOL isQRRoute(NSURL *url) {
     if (!url) return NO;
@@ -98,63 +169,83 @@ static BOOL isQRRoute(NSURL *url) {
     return [h caseInsensitiveCompare:@"qr"] == NSOrderedSame || [p hasPrefix:@"/qr"];
 }
 
-static BOOL navigateToScanPage(NSString **errOut) {
-    UIViewController *root = rootViewController();
-    if (!root) { if (errOut) *errOut = @"root VC 不存在"; return NO; }
-
-    UITabBarController *tab = nil;
-    if ([root isKindOfClass:[UITabBarController class]]) {
-        tab = (UITabBarController *)root;
-    } else {
-        for (UIViewController *c in root.childViewControllers) {
-            if ([c isKindOfClass:[UITabBarController class]]) { tab = (UITabBarController *)c; break; }
-        }
-    }
-    if (!tab) { if (errOut) *errOut = @"未找到 UITabBarController"; return NO; }
-
-    Class scanClass = NSClassFromString(@"YXQRCodeMainViewController");
-    if (!scanClass) { if (errOut) *errOut = @"找不到 YXQRCodeMainViewController 类"; return NO; }
-
-    // 1) 若导航栈里已有扫码页实例，直接切过去
-    for (UIViewController *tvc in tab.viewControllers) {
-        if (![tvc isKindOfClass:[UINavigationController class]]) continue;
-        UINavigationController *nav = (UINavigationController *)tvc;
-        for (UIViewController *vc in nav.viewControllers) {
-            if ([vc isKindOfClass:scanClass]) {
-                tab.selectedIndex = [tab.viewControllers indexOfObject:tvc];
-                [nav popToViewController:vc animated:NO];
-                return YES;
-            }
-        }
-    }
-
-    // 2) 没有 → 找 IMDialogListViewController 所在的 tab，push 新实例
-    Class listClass = NSClassFromString(@"IMDialogListViewController");
-    for (UIViewController *tvc in tab.viewControllers) {
-        if (![tvc isKindOfClass:[UINavigationController class]]) continue;
-        UINavigationController *nav = (UINavigationController *)tvc;
-        BOOL hasList = NO;
-        for (UIViewController *vc in nav.viewControllers) {
-            if (listClass && [vc isKindOfClass:listClass]) { hasList = YES; break; }
-        }
-        if (!hasList) continue;
-        tab.selectedIndex = [tab.viewControllers indexOfObject:tvc];
-        [nav popToRootViewControllerAnimated:NO];
-        UIViewController *scan = [[scanClass alloc] init];
-        if (!scan) { if (errOut) *errOut = @"实例化扫码页失败"; return NO; }
-        UINavigationController *weakNav = nav;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [weakNav pushViewController:scan animated:NO];
-        });
-        return YES;
-    }
-
-    if (errOut) *errOut = @"所有 tab 都没找到 IMDialogListViewController";
-    return NO;
+// 验证当前顶层是否是扫码页
+static BOOL topIsScanPage(void) {
+    UIViewController *vc = findExistingVC(NSClassFromString(@"YXQRCodeMainViewController"));
+    return vc != nil;
 }
 
-// ===== 签到/签退：callOncon://signin / callOncon://signout → 跳页 + 自动点击 =====
+static void tryNavigateScan(int remaining);
+
+static void tryNavigateScan(int remaining) {
+    UIViewController *existing = findExistingVC(NSClassFromString(@"YXQRCodeMainViewController"));
+    if (existing) {
+        // 已有现成实例：切到它所在 tab，pop 到它
+        UITabBarController *tab = findTabBarController();
+        UINavigationController *nav = existing.navigationController;
+        if (tab && nav) {
+            NSUInteger idx = [tab.viewControllers indexOfObject:nav];
+            if (idx != NSNotFound) tab.selectedIndex = idx;
+            [nav popToViewController:existing animated:NO];
+        }
+        showTopAlert(@"QRHook 已跳转扫码页", @"callOncon://qr");
+        return;
+    }
+
+    // 没有现成实例 → 找消息列表所在 tab，裸 push 新实例，然后验证
+    Class scanClass = NSClassFromString(@"YXQRCodeMainViewController");
+    Class listClass = NSClassFromString(@"IMDialogListViewController");
+    UITabBarController *tab = findTabBarController();
+    BOOL pushed = NO;
+    if (tab && scanClass) {
+        for (UIViewController *tvc in tab.viewControllers) {
+            if (![tvc isKindOfClass:[UINavigationController class]]) continue;
+            UINavigationController *nav = (UINavigationController *)tvc;
+            BOOL hasList = NO;
+            if (listClass) {
+                for (UIViewController *vc in nav.viewControllers) {
+                    if ([vc isKindOfClass:listClass]) { hasList = YES; break; }
+                }
+            } else {
+                hasList = YES; // 找不到列表类就取第一个 tab 兜底
+            }
+            if (!hasList) continue;
+            NSUInteger idx = [tab.viewControllers indexOfObject:tvc];
+            if (idx != NSNotFound) tab.selectedIndex = idx;
+            [nav popToRootViewControllerAnimated:NO];
+            UIViewController *scan = [[scanClass alloc] init];
+            UINavigationController *weakNav = nav;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [weakNav pushViewController:scan animated:NO];
+                // push 后 1.5 秒验证是否真的到了扫码页
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    if (topIsScanPage()) {
+                        showTopAlert(@"QRHook 已跳转扫码页", @"callOncon://qr");
+                    } else {
+                        // 失败重试（裸 init 可能无效，需要确认扫码页的创建方式）
+                        if (remaining > 0) {
+                            tryNavigateScan(remaining - 1);
+                        } else {
+                            showTopAlert(@"QRHook 跳转失败",
+                                @"裸实例化 YXQRCodeMainViewController 后页面未生效。\n"
+                                "请手动点开一次扫一扫，然后 Safari 输入 callOncon://diag，"
+                                "把剪贴板内容发我（新版 diag 已包含导航栏按钮）。");
+                        }
+                    }
+                });
+            });
+            pushed = YES;
+            break;
+        }
+    }
+    if (!pushed) {
+        showTopAlert(@"QRHook 跳转失败", @"未找到消息列表 tab，无法定位扫码页入口");
+    }
+}
+
+// ===== 签到/签退：轮询重试版 =====
 
 static UIButton *findButtonTitled(UIView *v, NSString *kw) {
     if ([v isKindOfClass:[UIButton class]]) {
@@ -168,68 +259,77 @@ static UIButton *findButtonTitled(UIView *v, NSString *kw) {
     return nil;
 }
 
-static void clickSignButtonAfter(NSString *want, NSTimeInterval delay) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        UIViewController *root = rootViewController();
-        UIWindow *window = root.view.window;
-        if (!window) { showTopAlert(@"QRHook", @"找不到 window，无法点击按钮"); return; }
-        UIButton *btn = findButtonTitled(window, want);
-        if (btn) {
-            [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
-            showTopAlert(@"QRHook 已自动点击", [NSString stringWithFormat:@"「%@」按钮", want]);
-        } else {
-            showTopAlert(@"QRHook 未找到按钮", [NSString stringWithFormat:@"页面上没有标题含「%@」的按钮", want]);
-        }
-    });
+// 收集页面上所有按钮标题（失败诊断用）
+static void collectButtonTitles(UIView *v, NSMutableString *out) {
+    if ([v isKindOfClass:[UIButton class]]) {
+        NSString *t = [(UIButton *)v titleForState:UIControlStateNormal] ?: @"";
+        if (t.length) [out appendFormat:@"'%@' ", t];
+    }
+    for (UIView *s in v.subviews) collectButtonTitles(s, out);
 }
 
-static BOOL navigateToSignPage(NSString *want, NSString **errOut) {
+static void pollAndClickButton(NSString *want, int remaining) {
     UIViewController *root = rootViewController();
-    if (!root) { if (errOut) *errOut = @"root VC 不存在"; return NO; }
-
-    UITabBarController *tab = nil;
-    if ([root isKindOfClass:[UITabBarController class]]) {
-        tab = (UITabBarController *)root;
-    } else {
-        for (UIViewController *c in root.childViewControllers) {
-            if ([c isKindOfClass:[UITabBarController class]]) { tab = (UITabBarController *)c; break; }
+    if (!root || !root.view.window) {
+        if (remaining > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ pollAndClickButton(want, remaining - 1); });
         }
+        return;
     }
-    if (!tab) { if (errOut) *errOut = @"未找到 UITabBarController"; return NO; }
+    UIButton *btn = findButtonTitled(root.view.window, want);
+    if (btn) {
+        [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+        showTopAlert(@"QRHook 已自动点击", [NSString stringWithFormat:@"「%@」按钮", want]);
+    } else if (remaining > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ pollAndClickButton(want, remaining - 1); });
+    } else {
+        NSMutableString *found = [NSMutableString string];
+        collectButtonTitles(root.view.window, found);
+        showTopAlert(@"QRHook 未找到按钮",
+            [NSString stringWithFormat:@"重试 10 次(约7秒)仍未找到「%@」按钮。\n页面上现有按钮: %@\n若列表为空，说明按钮是自定义控件不是 UIButton，请停在签到页后 Safari 输入 callOncon://diag 发我结果。", want, found.length ? found : @"(无)"]);
+    }
+}
+
+static BOOL navigateToSignPage(NSString **errOut) {
+    UIViewController *existing = findExistingVC(NSClassFromString(@"YXAppSignInViewController"));
+    if (existing) {
+        UITabBarController *tab = findTabBarController();
+        UINavigationController *nav = existing.navigationController;
+        if (tab && nav) {
+            NSUInteger idx = [tab.viewControllers indexOfObject:nav];
+            if (idx != NSNotFound) tab.selectedIndex = idx;
+            [nav popToViewController:existing animated:NO];
+        }
+        return YES;
+    }
 
     Class signClass = NSClassFromString(@"YXAppSignInViewController");
+    Class wbClass = NSClassFromString(@"YXWorkbenchMainViewController");
     if (!signClass) { if (errOut) *errOut = @"找不到 YXAppSignInViewController 类"; return NO; }
 
-    // 1) 栈里已有签到页实例 → 直接切过去
-    for (UIViewController *tvc in tab.viewControllers) {
-        if (![tvc isKindOfClass:[UINavigationController class]]) continue;
-        UINavigationController *nav = (UINavigationController *)tvc;
-        for (UIViewController *vc in nav.viewControllers) {
-            if ([vc isKindOfClass:signClass]) {
-                tab.selectedIndex = [tab.viewControllers indexOfObject:tvc];
-                [nav popToViewController:vc animated:NO];
-                return YES;
-            }
-        }
-    }
+    UITabBarController *tab = findTabBarController();
+    if (!tab) { if (errOut) *errOut = @"未找到 UITabBarController"; return NO; }
 
-    // 2) 没有 → 找工作台 tab（YXWorkbenchMainViewController），push 新签到页
-    Class wbClass = NSClassFromString(@"YXWorkbenchMainViewController");
     for (UIViewController *tvc in tab.viewControllers) {
         if (![tvc isKindOfClass:[UINavigationController class]]) continue;
         UINavigationController *nav = (UINavigationController *)tvc;
         BOOL hasWB = NO;
-        for (UIViewController *vc in nav.viewControllers) {
-            if (wbClass && [vc isKindOfClass:wbClass]) { hasWB = YES; break; }
+        if (wbClass) {
+            for (UIViewController *vc in nav.viewControllers) {
+                if ([vc isKindOfClass:wbClass]) { hasWB = YES; break; }
+            }
+        } else {
+            hasWB = YES;
         }
         if (!hasWB) continue;
-        tab.selectedIndex = [tab.viewControllers indexOfObject:tvc];
+        NSUInteger idx = [tab.viewControllers indexOfObject:tvc];
+        if (idx != NSNotFound) tab.selectedIndex = idx;
         [nav popToRootViewControllerAnimated:NO];
         UIViewController *sign = [[signClass alloc] init];
-        if (!sign) { if (errOut) *errOut = @"实例化 YXAppSignInViewController 失败"; return NO; }
         UINavigationController *weakNav = nav;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [weakNav pushViewController:sign animated:NO];
         });
@@ -264,7 +364,8 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
             NSString *e = nil;
             BOOL ok = navigateToSignPage(want, &e);
             if (ok) {
-                clickSignButtonAfter(want, 1.5);
+                // 轮询重试：每0.6秒找一次，最多10次（覆盖页面2秒+加载时间）
+                pollAndClickButton(want, 10);
             } else {
                 showTopAlert(@"QRHook 跳转失败", e);
             }
@@ -276,12 +377,9 @@ static BOOL myOpenURL(id self, SEL _cmd, UIApplication *application, NSURL *url,
         return YES;
     }
     if (isQRRoute(url)) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            NSString *e = nil;
-            BOOL ok = navigateToScanPage(&e);
-            showTopAlert(ok ? @"QRHook 已跳转扫码页" : @"QRHook 跳转失败",
-                         ok ? @"callOncon://qr" : e);
+            tryNavigateScan(2); // 最多重试 2 轮
         });
         if (gOrigOpenURLIMP) {
             return ((BOOL(*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))gOrigOpenURLIMP)
