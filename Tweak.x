@@ -369,6 +369,9 @@ static BOOL hasTapGesture(UIView *v) {
 }
 
 // 通过私有 _targets 触发手势的所有 target-action
+// v0.0.18：实测 _action KVC 可能读不到（诊断显示 YXAppSignInViewController.?），
+// target 能读到时兜底探测已知 action（tapOPAction:），并把 recognizer 作为 sender
+// ——真实点击时应用收到的 sender 就是这个 recognizer。
 static BOOL fireTapGestures(UIView *v) {
     BOOL fired = NO;
     for (UIGestureRecognizer *g in [v.gestureRecognizers copy]) {
@@ -383,8 +386,19 @@ static BOOL fireTapGestures(UIView *v) {
                 target = [ta valueForKey:@"_target"];
                 action = [ta valueForKey:@"_action"];
             } @catch (NSException *e) {}
+            if (!action.length && target) {
+                @try { action = [ta valueForKey:@"action"]; } @catch (NSException *e) {}
+            }
             if (target && action.length) {
                 SEL sel = NSSelectorFromString(action);
+                if ([target respondsToSelector:sel]) {
+                    void (*msg)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+                    msg(target, sel, g);
+                    fired = YES;
+                }
+            } else if (target) {
+                // action 名读不出来：探测签到页已知 action
+                SEL sel = @selector(tapOPAction:);
                 if ([target respondsToSelector:sel]) {
                     void (*msg)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
                     msg(target, sel, g);
@@ -500,11 +514,11 @@ static void pollAndClickControl(NSString *want, BOOL exact, int remaining) {
         [NSString stringWithFormat:@"重试 30 次(约18秒)仍未找到「%@」。\n页面上现有控件/文本: %@\n请把 callOncon://diag 的剪贴板内容发我（新版已含签到类方法列表）。", want, found.length ? found : @"(无)"]);
 }
 
-static BOOL navigateToSignPage(NSString **errOut) {
-    // v0.0.16：不再复用旧的签到页实例。
-    // 原因：签到完成后栈里是 [工作台, 签到页, 结果页]，旧签到页状态已是"完成"，
-    // 结果页还压在上面。若 pop 回旧签到页去触发签退，tapOPAction:/手势已失效，
-    // 这就是"signout 没触发"的根因。必须重建新实例。
+static BOOL navigateToSignPage(NSString *want, NSString **errOut) {
+    // v0.0.18：优先走应用真实入口——pop 回工作台后点「签到/签退」入口，
+    // 这样新签到页的 op_string 由应用自己正确初始化（裸 init 的 VC op=0，
+    // tapOPAction: 内部按 op 分支会直接空转，这是 v0.0.16/17 没反应的另一根因）。
+    // 找不到入口才兜底裸建 VC push。
     Class signClass = NSClassFromString(@"YXAppSignInViewController");
     Class wbClass = NSClassFromString(@"YXWorkbenchMainViewController");
     if (!signClass) { if (errOut) *errOut = @"找不到 YXAppSignInViewController 类"; return NO; }
@@ -526,12 +540,37 @@ static BOOL navigateToSignPage(NSString **errOut) {
         if (!hasWB) continue;
         NSUInteger idx = [tab.viewControllers indexOfObject:tvc];
         if (idx != NSNotFound) tab.selectedIndex = idx;
-        [nav popToRootViewControllerAnimated:NO];
-        UIViewController *sign = [[signClass alloc] init];
         UINavigationController *weakNav = nav;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+        NSString *weakWant = [want copy];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            [weakNav pushViewController:sign animated:NO];
+            // 1) 找工作台里「签到/签退」真实入口
+            BOOL tapped = NO;
+            UIViewController *wb = findExistingVC(wbClass);
+            if (wb && wb.isViewLoaded && wb.view) {
+                UIControl *btn = findSignControl(wb.view, weakWant, NO);
+                if (btn) {
+                    [(UIControl *)btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+                    tapped = YES;
+                } else {
+                    // 入口可能是 UIView+手势+UILabel 结构：从 label 向上找手势
+                    UIView *lbl = findLabelMatching(wb.view, weakWant, NO);
+                    UIView *cur = lbl;
+                    for (int hop = 0; cur && hop < 6 && !tapped; hop++) {
+                        if (fireTapGestures(cur)) tapped = YES;
+                        cur = cur.superview;
+                    }
+                    if (!tapped && lbl && [lbl isKindOfClass:[UIControl class]]) {
+                        [(UIControl *)lbl sendActionsForControlEvents:UIControlEventTouchUpInside];
+                        tapped = YES;
+                    }
+                }
+            }
+            // 2) 兜底：裸建 VC push（op 可能为 0，不完美但可试）
+            if (!tapped) {
+                UIViewController *sign = [[signClass alloc] init];
+                [weakNav pushViewController:sign animated:NO];
+            }
         });
         return YES;
     }
@@ -740,7 +779,7 @@ static void waitThenFire(NSString *want, int remaining) {
 
 static void startSignFlow(NSString *want, int remaining) {
     NSString *e = nil;
-    BOOL ok = navigateToSignPage(&e);
+    BOOL ok = navigateToSignPage(want, &e);
     if (!ok) {
         if (remaining > 0) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
@@ -750,7 +789,8 @@ static void startSignFlow(NSString *want, int remaining) {
         }
         return;
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+    // 入口点击/兜底 push 在 0.6s 后进行，签到页加载也要时间，放宽到 1.5s 后开始轮询
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         waitThenFire(want, 30);
     });
