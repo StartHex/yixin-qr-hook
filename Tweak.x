@@ -501,18 +501,10 @@ static void pollAndClickControl(NSString *want, BOOL exact, int remaining) {
 }
 
 static BOOL navigateToSignPage(NSString **errOut) {
-    UIViewController *existing = findExistingVC(NSClassFromString(@"YXAppSignInViewController"));
-    if (existing) {
-        UITabBarController *tab = findTabBarController();
-        UINavigationController *nav = existing.navigationController;
-        if (tab && nav) {
-            NSUInteger idx = [tab.viewControllers indexOfObject:nav];
-            if (idx != NSNotFound) tab.selectedIndex = idx;
-            [nav popToViewController:existing animated:NO];
-        }
-        return YES;
-    }
-
+    // v0.0.16：不再复用旧的签到页实例。
+    // 原因：签到完成后栈里是 [工作台, 签到页, 结果页]，旧签到页状态已是"完成"，
+    // 结果页还压在上面。若 pop 回旧签到页去触发签退，tapOPAction:/手势已失效，
+    // 这就是"signout 没触发"的根因。必须重建新实例。
     Class signClass = NSClassFromString(@"YXAppSignInViewController");
     Class wbClass = NSClassFromString(@"YXWorkbenchMainViewController");
     if (!signClass) { if (errOut) *errOut = @"找不到 YXAppSignInViewController 类"; return NO; }
@@ -566,40 +558,64 @@ static BOOL vcIsLoadingSign(UIViewController *vc) {
     return loading;
 }
 
-// 找到签到 VC（导航栈里）
+// 找到签到 VC：优先取导航栈顶部的实例（避免拿到被 pop 的旧实例）
 static UIViewController *topSignVC(void) {
+    Class signCls = NSClassFromString(@"YXAppSignInViewController");
+    UITabBarController *tab = findTabBarController();
+    if (tab) {
+        for (UIViewController *tvc in tab.viewControllers) {
+            if (![tvc isKindOfClass:[UINavigationController class]]) continue;
+            UINavigationController *nav = (UINavigationController *)tvc;
+            NSArray *stack = nav.viewControllers;
+            for (UIViewController *vc in [stack reverseObjectEnumerator]) {
+                if ([vc isKindOfClass:signCls]) return vc;
+            }
+        }
+    }
     UIViewController *root = rootViewController();
     while (root && root.presentedViewController) root = root.presentedViewController;
-    UIViewController *found = findExistingVC(NSClassFromString(@"YXAppSignInViewController"));
-    return found ?: root;
+    return root;
 }
 
-// 模拟点击打卡：优先触发 signImageView 上的 Tap 手势（真实点击路径），
-// 兜底调 tapOPAction: 并传 nil sender。全程 @try 包裹。
+// v0.0.16：直接调用 VC 的打卡 action tapOPAction: 并传 signImageView 作为 sender。
+// 这是应用自己的按钮点击方法（诊断 65 个方法里明确存在），最可靠。
+// v0.0.15 改成"找 signImageView 手势 + tapOPAction:nil"是错的：
+//   signImageView 是 UIImageView，无 Tap 手势也无 UIControl 事件，
+//   而 tapOPAction: 传 nil 内部不认 sender → 什么都不做 → 没打卡。
+// v0.0.14 的闪退是 sendRequestByType:IP: hook 导致，与 tapOPAction: 无关。
+// 全程 @try 包裹，并把结果写剪贴板辅助诊断。
 static NSString *fireSignSafely(void) {
     UIViewController *vc = topSignVC();
     if (!vc) return @"未找到签到页 VC";
-    NSString *how = @"";
+    NSString *how = @"未找到可触发的打卡方法";
     @try {
-        UIView *signImg = nil;
+        id signImg = nil;
         @try { signImg = [vc valueForKey:@"signImageView"]; } @catch (NSException *e) {}
-        if ([signImg isKindOfClass:[UIView class]]) {
-            if (fireTapGestures(signImg)) {
-                how = @"(signImageView 手势)";
-            } else if ([signImg isKindOfClass:[UIControl class]]) {
-                [(UIControl *)signImg sendActionsForControlEvents:UIControlEventTouchUpInside];
-                how = @"(UIControl 事件)";
+        if (!signImg) signImg = vc.view;
+        if ([vc respondsToSelector:@selector(tapOPAction:)]) {
+            gSignResultOK = NO;
+            ((void (*)(id, SEL, id))objc_msgSend)(vc, @selector(tapOPAction:), signImg);
+            how = [NSString stringWithFormat:@"tapOPAction:(sender=%@)",
+                   NSStringFromClass([signImg class])];
+        } else {
+            // 兜底：手势 / UIControl
+            if ([signImg isKindOfClass:[UIView class]]) {
+                if (fireTapGestures((UIView *)signImg)) how = @"signImageView 手势";
+                else if ([signImg isKindOfClass:[UIControl class]]) {
+                    [(UIControl *)signImg sendActionsForControlEvents:UIControlEventTouchUpInside];
+                    how = @"UIControl 事件";
+                }
             }
         }
-        if (!how.length && [vc respondsToSelector:@selector(tapOPAction:)]) {
-            gSignResultOK = NO;
-            ((void (*)(id, SEL, id))objc_msgSend)(vc, @selector(tapOPAction:), nil);
-            how = @"(tapOPAction:)";
-        }
     } @catch (NSException *e) {
-        return [NSString stringWithFormat:@"触发时异常: %@", e.reason ?: @"未知"];
+        how = [NSString stringWithFormat:@"异常: %@", e.reason ?: @"未知"];
     }
-    return how.length ? how : @"未找到可触发的打卡控件";
+    // 触发后把页面状态写剪贴板（覆盖式，便于回传诊断）
+    NSString *state = [NSString stringWithFormat:@"[QRHook signin] how=%@ loading=%@ op=%@\n",
+        how, [vc valueForKey:@"signIsLoading"] ?: @"nil",
+        ([vc valueForKey:@"op_string"] ?: @"nil")];
+    [[UIPasteboard generalPasteboard] setString:state];
+    return how;
 }
 
 // 轮询结果页是否出现（成功页 YXAppSignResultViewController），作为成功判据
@@ -607,7 +623,7 @@ static BOOL signResultPageAppeared(void) {
     return findExistingVC(NSClassFromString(@"YXAppSignResultViewController")) != nil;
 }
 
-// 等待定位加载完成后触发，最多 30 次 ×0.6s ≈ 18 秒
+// 等待页面就绪 + 定位完成后触发，最多 30 次 ×0.6s ≈ 18 秒
 static void waitThenFire(NSString *want, int remaining) {
     UIViewController *vc = topSignVC();
     if (!vc) {
@@ -617,7 +633,11 @@ static void waitThenFire(NSString *want, int remaining) {
         }
         return;
     }
-    if (vcIsLoadingSign(vc) && remaining > 0) {
+    // 先等 signImageView 就绪（viewDidLoad/setupImageOP 完成），否则 tapOPAction 无目标
+    id signImg = nil;
+    @try { signImg = [vc valueForKey:@"signImageView"]; } @catch (NSException *e) {}
+    BOOL viewReady = (signImg != nil);
+    if ((!viewReady || vcIsLoadingSign(vc)) && remaining > 0) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ waitThenFire(want, remaining - 1); });
         return;
